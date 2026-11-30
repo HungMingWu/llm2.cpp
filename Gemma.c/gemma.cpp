@@ -2435,14 +2435,6 @@ gemm_fpx_scalar(
     }
 }
 
-static inline std::mdspan<const floatx, std::dims<2>, std::layout_stride>
-gemm_fpx_input_view(const floatx *src, int rows, int cols, int stride)
-{
-  std::dims<2> extents(rows, cols);
-  if (stride == 0) stride = cols;
-  return {src, std::layout_stride::mapping(extents, std::array<size_t, 2>{(size_t)stride, 1})};
-}
-
 // thread_local is critical here since these will be used in openmp threads
 thread_local static std::vector<float> gemm_fpx_pack_scratch;
 
@@ -4079,14 +4071,16 @@ forward_text_chunk(
       floatx *dst_b = dst + ((size_t)hd * ntok + t0) * hdim;
       size_t woff = (size_t)hd * hdim * dim;
       std::mdspan dst_view(dst_b, tn, hdim);
+      std::mdspan x_view(tb->x.data() + (size_t)t0 * dim, tn, dim);
+      std::mdspan x_i8_view(tb->x_i8.data() + (size_t)t0 * dim, tn, dim);
 
       if (!quant) {
         if (gemm_fpx(dst_view,
-	    std::submdspan(w->fpx, std::pair { hd * hdim, (hd + 1) * hdim }, std::full_extent), gemm_fpx_input_view(tb->x.data() + (size_t)t0 * dim, tn, dim, 0)) == 1)
+	    std::submdspan(w->fpx, std::pair { hd * hdim, (hd + 1) * hdim }, std::full_extent), x_view) == 1)
           quit = true;
       } else {
         if (gemm_int8(dst_view, std::mdspan(w->i8.q + woff, hdim, dim), w->i8.scales + hd * hdim,
-                      std::mdspan(tb->x_i8.data() + (size_t)t0 * dim, tn, dim), tb->xsc.data() + t0) == 1)
+                      x_i8_view, tb->xsc.data() + t0) == 1)
           quit = true;
       }
     }
@@ -4190,9 +4184,9 @@ forward_text_chunk(
         {
           int q_start = qbi * qk;
 
-          /* xq[h, q_start:q_end, :] (q_end - q_start, hdim) */
-          floatx *qb = tb->xq.data() + h * ntok * hdim + q_start * hdim;
           int q_end = std::min(q_start + qk, ntok);
+	  /* xq[h, q_start:q_end, :] (q_end - q_start, hdim) */
+	  auto qb = std::submdspan(xq, h, std::pair { q_start, q_end }, std::full_extent);
           int qabs_e = spos + q_end;
           int qabs_s = spos + q_start;
           if (sliding && qabs_s >= tc->slide) {
@@ -4209,7 +4203,7 @@ forward_text_chunk(
                 k_cache + (size_t)h_kv * tb->clen * hdim, tb->clen, hdim);
 
             /* typically people don't quantize this */
-            if (gemm_fpx(std::submdspan(att_h, std::pair { q_start, q_end }, std::pair { k_start, k_end }), std::submdspan(kb, std::pair { k_start, k_end }, std::full_extent), gemm_fpx_input_view(qb, q_end - q_start, hdim, 0)) == 1)
+            if (gemm_fpx(std::submdspan(att_h, std::pair { q_start, q_end }, std::pair { k_start, k_end }), std::submdspan(kb, std::pair { k_start, k_end }, std::full_extent), qb) == 1)
               quit = true;
 
             /* apply causal mask & sliding window mask */
@@ -4255,7 +4249,7 @@ forward_text_chunk(
           /* k_cache[h_kv, :, :] (clen, hdim) */
           floatx *xk_head = k_cache + (size_t)h_kv * tb->clen * hdim;
           /* att_h = xq_head @ xk_head^T */
-          if (gemm_fpx(att_h, gemm_fpx_input_view(xk_head, max_k, hdim, 0), xq_head))
+          if (gemm_fpx(att_h, std::mdspan(xk_head, max_k, hdim), xq_head))
             quit = true;
 
           for (int qi = 0; qi < ntok; qi++) {
@@ -4283,12 +4277,13 @@ forward_text_chunk(
     }
     if (is_interrupted()) return 1;
     /* x (ntok, dim) = xo_head (ntok, hdim) @ wo^T (hdim, dim) */
+    std::mdspan xo1(tb->xo.data(), ntok, q_sz);
     if (!quant) {
-      if (gemm_fpx(x, layer.wo.fpx, gemm_fpx_input_view(tb->xo.data(), ntok, q_sz, q_sz)) == 1)
+      if (gemm_fpx(x, layer.wo.fpx, xo1) == 1)
         return 1;
     } else {
       quantize_acts(std::mdspan(tb->xo_i8.data(), ntok, q_sz), tb->xosc.data(),
-                    std::mdspan(tb->xo.data(), ntok, q_sz));
+                    xo1);
       if (gemm_int8(x, std::mdspan(layer.wo.i8.q, dim, q_sz), layer.wo.i8.scales,
                     std::mdspan(tb->xo_i8.data(), ntok, q_sz), tb->xosc.data()) == 1)
         return 1;
