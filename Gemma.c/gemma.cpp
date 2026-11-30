@@ -4251,11 +4251,11 @@ forward_text_chunk(
           gemm_fpx_nn(xo_blk, v_block, att_blk);
         } else { /* mask=false, take the dense path */
           /* (ntok, hdim) */
-          floatx *xq_head = tb->xq.data() + h * ntok * hdim; /* xq[h, :, :] */
+          std::mdspan xq_head = std::submdspan(xq, h, std::full_extent, std::full_extent); /* xq[h, :, :] */
           /* k_cache[h_kv, :, :] (clen, hdim) */
           floatx *xk_head = k_cache + (size_t)h_kv * tb->clen * hdim;
           /* att_h = xq_head @ xk_head^T */
-          if (gemm_fpx(att_h, gemm_fpx_input_view(xk_head, max_k, hdim, 0), gemm_fpx_input_view(xq_head, ntok, hdim, 0)))
+          if (gemm_fpx(att_h, gemm_fpx_input_view(xk_head, max_k, hdim, 0), xq_head))
             quit = true;
 
           for (int qi = 0; qi < ntok; qi++) {
