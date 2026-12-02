@@ -147,6 +147,10 @@
 #include <tuple>
 #include <vector>
 #include <variant>
+#include <stdexec/execution.hpp>
+#include <exec/static_thread_pool.hpp>
+
+namespace ex = STDEXEC;
 
 import cli;
 import io;
@@ -3157,18 +3161,12 @@ static void rope_freqs_pos(floatx *slid, floatx *full, int hdim, float theta_l,
  * RoPE frequency table for the `n` positions starting at `pos`, one
  * `hdim` block per position, `stride` floats apart in both tables.
  */
-static void rope_freqs(floatx *slid, floatx *full, int hdim, int stride,
+static ex::sender auto rope_freqs(ex::task_scheduler scheduler, floatx *slid, floatx *full, int hdim, int stride,
                        float theta_l, float theta_g, int pos, int n) {
-
-  if (n > 1) {
-    int t;
-    for (t = 0; t < n; t++) {
-      rope_freqs_pos(slid + (size_t)t * stride, full + (size_t)t * stride, hdim,
-                     theta_l, theta_g, pos + t);
-    }
-  } else {
-    rope_freqs_pos(slid, full, hdim, theta_l, theta_g, pos);
-  }
+  return ex::bulk(ex::schedule(scheduler), n, [=](int t) {
+    rope_freqs_pos(slid + (size_t)t * stride, full + (size_t)t * stride, hdim,
+                   theta_l, theta_g, pos + t);
+  });
 }
 
 /**
@@ -3720,9 +3718,10 @@ forward_text_decode(
     return 1;
   }
 
+  exec::static_thread_pool pool{8};
   /* precompute cos & sin for all frequencies (used in RoPE) */
-  rope_freqs(tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/0, tc->theta_l,
-             tc->theta_g, pos, 1);
+  ex::sender auto op1 = rope_freqs(ex::task_scheduler{pool.get_scheduler()}, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/0, tc->theta_l, tc->theta_g, pos, 1);
+  ex::sync_wait(std::move(op1));
   if (is_interrupted()) return 1;
 
   /* forward all the layers */
@@ -4010,9 +4009,10 @@ forward_text_chunk(
     return 1;
   }
 
+  exec::static_thread_pool pool{8};
   /* precompute RoPE angles */
-  rope_freqs(tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/hdim, tc->theta_l,
-             tc->theta_g, spos, ntok);
+  ex::sender auto op1 = rope_freqs(ex::task_scheduler{pool.get_scheduler()}, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/hdim, tc->theta_l, tc->theta_g, spos, ntok);
+  ex::sync_wait(std::move(op1));
   if (is_interrupted()) return 1;
 
   floatx asc = (floatx)(1.0f / sqrtf((float)tc->q_scale));
