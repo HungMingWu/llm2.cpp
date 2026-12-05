@@ -3699,7 +3699,7 @@ forward_vision(VisionEncoder *enc, TextConfig *tc, TextBuffer *tb,
 }
 
 int
-forward_text_decode(
+forward_text_decode(ex::task_scheduler scheduler,
   TextDecoder *dec, TextBuffer *tb, int pos, bool quant, bool do_logit
 )
 {
@@ -3718,9 +3718,8 @@ forward_text_decode(
     return 1;
   }
 
-  exec::static_thread_pool pool{8};
   /* precompute cos & sin for all frequencies (used in RoPE) */
-  ex::sender auto op1 = rope_freqs(ex::task_scheduler{pool.get_scheduler()}, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/0, tc->theta_l, tc->theta_g, pos, 1);
+  ex::sender auto op1 = rope_freqs(scheduler, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/0, tc->theta_l, tc->theta_g, pos, 1);
   ex::sync_wait(std::move(op1));
   if (is_interrupted()) return 1;
 
@@ -3976,6 +3975,7 @@ forward_text_decode(
 /* language model forward (a chunk of tokens) */
 static int
 forward_text_chunk(
+  ex::task_scheduler scheduler,
   TextDecoder *dec,
   TextBuffer  *tb,
   int          spos,
@@ -4009,9 +4009,8 @@ forward_text_chunk(
     return 1;
   }
 
-  exec::static_thread_pool pool{8};
   /* precompute RoPE angles */
-  ex::sender auto op1 = rope_freqs(ex::task_scheduler{pool.get_scheduler()}, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/hdim, tc->theta_l, tc->theta_g, spos, ntok);
+  ex::sender auto op1 = rope_freqs(scheduler, tb->cs_slid.data(), tb->cs_full.data(), hdim, /*fstr=*/hdim, tc->theta_l, tc->theta_g, spos, ntok);
   ex::sync_wait(std::move(op1));
   if (is_interrupted()) return 1;
 
@@ -4401,7 +4400,7 @@ forward_text_chunk(
 NO_FAST_MATH_END;
 
 /* language + vision model forward */
-int forward_gemma_decode(GemmaModel *model, TextBuffer *tb, int token, int pos) {
+int forward_gemma_decode(ex::task_scheduler scheduler, GemmaModel *model, TextBuffer *tb, int token, int pos) {
   TextDecoder *dec = model->decoder.get();
   int rc;
 
@@ -4432,7 +4431,7 @@ int forward_gemma_decode(GemmaModel *model, TextBuffer *tb, int token, int pos) 
   if (is_interrupted()) {
     rc = 1;
   } else {
-    rc = forward_text_decode(model->decoder.get(), tb, pos, model->quant, true);
+    rc = forward_text_decode(scheduler, model->decoder.get(), tb, pos, model->quant, true);
   }
   return rc;
 }
@@ -4440,6 +4439,7 @@ int forward_gemma_decode(GemmaModel *model, TextBuffer *tb, int token, int pos) 
 /* language model prefill */
 int
 forward_gemma_prefill(
+  ex::task_scheduler scheduler,
   GemmaModel *model,
   TextBuffer *tb,
   std::span<const int> tokens,
@@ -4491,7 +4491,7 @@ forward_gemma_prefill(
       }
     }
 
-    int rc = forward_text_chunk(
+    int rc = forward_text_chunk(scheduler,
       dec, tb, *pos + off, cur_len, true, model->quant,
       is_last_chunk && do_logit
     );
@@ -4506,6 +4506,7 @@ forward_gemma_prefill(
 /* vision model forward + embedding prefill */
 int
 forward_gemma_image(
+  ex::task_scheduler scheduler,
   GemmaModel   *model,
   TextBuffer   *tb,
   VisionBuffer *vb,
@@ -4529,6 +4530,7 @@ forward_gemma_image(
   int img_tok = dec->config.img_tok;
 
   int suc = forward_text_chunk(
+    scheduler,
     /* gemma 3 models uses bi-directional attention for vision tokens */
     dec, tb, *pos, img_tok, false, model->quant, do_logit
   );
@@ -4965,10 +4967,13 @@ sample(
   std::tuple<double, int, double, int> stats{};
   auto &[prefill_elapsed, prefill_toks, gen_elapsed, gen_toks] = stats;
 
+  exec::static_thread_pool pool{8};
+  ex::task_scheduler scheduler(pool.get_scheduler());
+
   // `<bos>` is always the very first token of the sequence
   prf_t0      = now_sec();
   bos_tok = model->tokenizer->bos;
-  if (forward_gemma_prefill(
+  if (forward_gemma_prefill(scheduler,
         model, tb, std::span(&bos_tok, 1), &pos, options.chunk_size, visited, false
       ) == 1)
   {
@@ -4986,7 +4991,7 @@ sample(
     {
       // pure auto-regressive step
       gen_t0 = now_sec();
-      if (forward_gemma_decode(model, tb, token, pos) == 1) return stats;
+      if (forward_gemma_decode(scheduler, model, tb, token, pos) == 1) return stats;
       pos++;
 
       if (is_interrupted()) break;
@@ -5007,7 +5012,7 @@ sample(
 
       if (injected.type == INJECT_TEXT)
       {
-        if (forward_gemma_prefill(
+        if (forward_gemma_prefill(scheduler,
               model, tb, injected.tokens, &pos, options.chunk_size,
               visited, is_last
             ) == 1)
@@ -5017,7 +5022,7 @@ sample(
       }
       else if (injected.type == INJECT_IMAG)
       {
-        if (forward_gemma_image(
+        if (forward_gemma_image(scheduler,
               model, tb, vb, injected.image, &pos, is_last
             ) == 1)
         {
