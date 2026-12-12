@@ -4281,7 +4281,7 @@ forward_text_chunk(
         /* (ntok, max_k) */
         std::mdspan att_h = std::submdspan(att, h, std::full_extent, std::full_extent);
         /* (clen, hdim) */
-        std::mdspan xv_head(&values[h_kv, 0, 0], tb->clen, hdim);
+        std::mdspan xv_head = std::submdspan(values, h_kv, std::full_extent, std::full_extent);
         std::mdspan xo_head = std::submdspan(xo, std::full_extent, h, std::full_extent); /* (ntok, hdim) */
 
         /* blockwise causal masking, the tiling algorithm used in the
@@ -4320,8 +4320,7 @@ forward_text_chunk(
           for (int k_start = spos_b; k_start < qabs_e; k_start += qk) {
             /* k_cache[h_kv, k_start:k_end, :] (k_end - k_start, hdim) */
             int k_end = std::min(k_start + qk, max_k);
-            std::mdspan kb(
-                &keys[h_kv, 0, 0], tb->clen, hdim);
+            std::mdspan kb = std::submdspan(keys, h_kv, std::full_extent, std::full_extent);
 
             /* typically people don't quantize this */
             if (gemm_fpx(std::submdspan(att_h, std::pair { q_start, q_end }, std::pair { k_start, k_end }), std::submdspan(kb, std::pair { k_start, k_end }, std::full_extent), qb) == 1)
@@ -4367,24 +4366,22 @@ forward_text_chunk(
         } else { /* mask=false, take the dense path */
           /* (ntok, hdim) */
           std::mdspan xq_head = std::submdspan(xq, h, std::full_extent, std::full_extent); /* xq[h, :, :] */
-          /* k_cache[h_kv, :, :] (clen, hdim) */
-          floatx *xk_head = &keys[h_kv, 0, 0];
+          /* k_cache[h_kv, :max_k, :] (max_k, hdim) */
+          std::mdspan xk_head = std::submdspan(keys, h_kv, std::pair { 0, max_k }, std::full_extent);
           /* att_h = xq_head @ xk_head^T */
-          if (gemm_fpx(att_h, std::mdspan(xk_head, max_k, hdim), xq_head))
+          if (gemm_fpx(att_h, xk_head, xq_head))
             quit = true;
 
           for (int qi = 0; qi < ntok; qi++) {
-            floatx *att_row = &att_h[0, 0]  + qi * max_k;
-
             /* optional tanh softcapping */
             for (int t = 0; t < max_k; t++) {
               if (tc->sc_att != 0.0f) {
-                float val = (float)att_row[t] / tc->sc_att;
-                att_row[t] = (floatx)(tanhf(val) * tc->sc_att);
+                float val = (float)att_h[qi, t] / tc->sc_att;
+                att_h[qi, t] = (floatx)(tanhf(val) * tc->sc_att);
               }
             }
             /* softmax */
-            softmax(att_row, att_row, max_k);
+            softmax(&att_h[qi, 0], &att_h[qi, 0], max_k);
           }
           /* xo_head (ntok, hdim) = att_h (ntok, max_k)
            *                      @ xv_head[:max_k] (max_k, hdim) */
