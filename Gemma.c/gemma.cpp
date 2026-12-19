@@ -3071,7 +3071,7 @@ static inline float gelu_tanh(float x) {
  *   dst[i] = gelu(src[i] + bias[i % dim]) * mul[i]
  * `bias` and `mul` are optional, NULL means "no bias" / "no multiply".
  */
-static ex::sender auto gelu(ex::task_scheduler scheduler, 
+static ex::sender auto gelu(ex::task_scheduler scheduler,
 		 std::mdspan<floatx, std::dims<2>> dst, std::mdspan<const floatx, std::dims<2>> src,
                  const floatx *bias, const floatx *mul) {
   return ex::schedule(scheduler) | ex::bulk(ex::par, dst.extent(0), [=](size_t i) noexcept {
@@ -3366,6 +3366,36 @@ prepare_longimage(
 
 NO_FAST_MATH_BEGIN;
 
+static ex::sender auto copyTo(ex::task_scheduler scheduler,
+                              std::mdspan<floatx, std::dims<2>> dst,
+                              std::mdspan<const floatx, std::dims<2>> src)
+{
+  return ex::schedule(scheduler) | ex::then([=] {
+    for (int i = 0; i < dst.extent(0); i++) {
+      for (int j = 0; j < dst.extent(1); j++) {
+        dst[i, j] = src[i, j];
+      }
+    }
+  });
+}
+
+ex::sender auto stop_checkpoint(std::stop_token token) {
+    return ex::just()
+         | ex::let_value([token] {
+               using Continue = decltype(ex::just());
+               using Stop = decltype(ex::just_stopped());
+
+               using Result =
+                   exec::variant_sender<Continue, Stop>;
+
+               if (token.stop_requested()) {
+                   return Result{ex::just_stopped()};
+               }
+
+               return Result{ex::just()};
+           });
+}
+
 /**
  * Vision forward pass (SigLIP)
  * img: (img_px, img_px, 3)
@@ -3445,17 +3475,16 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
 
   if (is_interrupted())
     return 1;
-
+  std::stop_token token = interrupted_source.get_token();
   /* encoder layers */
   for (const auto &layer : enc.layers) {
-    for (int i = 0; i < npatch; i++) {
-      for (int j = 0; j < dim; j++) {
-        vb->resid[i, j] = vb->x[i, j];
-      }
-    }
-
-    ex::sync_wait(layernorm(scheduler, vb->x.view(), vb->x.view(), layer.n1, layer.n1_b, vc->eps));
-    if (is_interrupted())
+    auto result = ex::sync_wait(
+        exec::sequence(
+	  copyTo(scheduler, vb->resid.view(), vb->x.view()),
+          layernorm(scheduler, vb->x.view(), vb->x.view(), layer.n1, layer.n1_b, vc->eps),
+	  stop_checkpoint(token)
+        ));
+    if (!result)
       return 1;
 
     /* QKV projections */
@@ -3659,23 +3688,6 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
     return 1;
 
   return 0;
-}
-
-ex::sender auto stop_checkpoint(std::stop_token token) {
-    return ex::just()
-         | ex::let_value([token] {
-               using Continue = decltype(ex::just());
-               using Stop = decltype(ex::just_stopped());
-
-               using Result =
-                   exec::variant_sender<Continue, Stop>;
-
-               if (token.stop_requested()) {
-                   return Result{ex::just_stopped()};
-               }
-
-               return Result{ex::just()};
-           });
 }
 
 using qkv_projection_sender =
