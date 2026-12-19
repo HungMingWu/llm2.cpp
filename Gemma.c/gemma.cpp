@@ -3563,27 +3563,19 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
     if (is_interrupted())
       return 1;
 
-    /* add output bias */
-    for (int i = 0; i < npatch; i++) {
-      for (int j = 0; j < dim; j++) {
-        vb->x[i, j] += layer.bo[j];
-      }
-    }
-    if (is_interrupted())
-      return 1;
-
-    /* residual connection */
-    ex::sender auto add = [=] {
+    /* add output bias and residual connection */
+    ex::sender auto output_bias_residual_sender = [=] {
       return ex::schedule(scheduler) | ex::bulk(ex::par, npatch, [=](size_t i) noexcept {
 	for (int j = 0; j < dim; j++) {
-	  vb->x[i, j] = std::clamp<floatx>(vb->x[i, j] + vb->resid[i, j], -FLOATX_MAX, FLOATX_MAX);
+	  const floatx x_with_bias = vb->x[i, j] + layer.bo[j];
+	  vb->x[i, j] = std::clamp<floatx>(x_with_bias + vb->resid[i, j], -FLOATX_MAX, FLOATX_MAX);
 	}
       });
     }();
 
     result = ex::sync_wait(
 	exec::sequence(
-	  add,
+	  output_bias_residual_sender,
 	  stop_checkpoint(token),
 	  copyTo(scheduler, vb->resid.view(), vb->x.view()),
           layernorm(scheduler, vb->x.view(), vb->x.view(), layer.n2, layer.n2_b, vc->eps),
