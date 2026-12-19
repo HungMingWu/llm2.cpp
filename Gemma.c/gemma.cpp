@@ -2468,6 +2468,30 @@ gemm_fpx_scalar(
     }
 }
 
+template <ex::scope_token ScopeToken, class DstLayoutPolicy, class MatLayoutPolicy, class SrcLayoutPolicy>
+static inline void
+gemm_fpx_scalar(
+  ex::task_scheduler scheduler,
+  ScopeToken token,
+  std::mdspan<floatx, std::dims<2>, DstLayoutPolicy> dst,
+  std::mdspan<const floatx, std::dims<2>, MatLayoutPolicy> mat,
+  std::mdspan<const floatx, std::dims<2>, SrcLayoutPolicy> src
+)
+{
+  for (size_t i = 0; i < dst.extent(0); i++) {
+    auto row_sender = ex::schedule(scheduler) | ex::then([=]() noexcept {
+        for (size_t j = 0; j < dst.extent(1); j++)
+        {
+          float sum = 0.0f;
+          for (size_t l = 0; l < src.extent(1); l++)
+            sum += (float)src[i, l] * (float)mat[j, l];
+          dst[i, j] = (floatx)sum;
+        }
+      });
+    ex::spawn(std::move(row_sender), token);
+  }
+}
+
 /* Accumulate Ap.T @ Bp into an 8x8 tile. Both panels have shape (kc, 8). */
 static inline void
 gemm_fpx_kernel_accum(
@@ -2619,10 +2643,9 @@ gemm_fpx_compute_block(
  * fpx matrix-matrix multiply (NT)
  * fpx src (m, k) @ fpx mat.T (k, n) = fpx dst (m, n)
  */
-template <class DstLayoutPolicy>
 static void
 gemm_fpx(
-  std::mdspan<floatx, std::dims<2>, DstLayoutPolicy> dst,
+  std::mdspan<floatx, std::dims<2>> dst,
   std::mdspan<const floatx, std::dims<2>, std::layout_stride> mat,
   std::mdspan<const floatx, std::dims<2>, std::layout_stride> src
 )
@@ -2711,6 +2734,107 @@ gemm_fpx(
   if (n_full < n && m_full > 0)
   {
     gemm_fpx_scalar(
+      std::submdspan(dst, std::pair{0, m_full}, std::pair{n_full, n}),
+      std::submdspan(mat, std::pair{n_full, n}, std::full_extent),
+      std::submdspan(src, std::pair{0, m_full}, std::full_extent)
+    );
+  }
+}
+
+template <ex::scope_token ScopeToken>
+static void
+gemm_fpx(
+  ex::task_scheduler scheduler,
+  ScopeToken token,
+  std::mdspan<floatx, std::dims<2>> dst,
+  std::mdspan<const floatx, std::dims<2>, std::layout_stride> mat,
+  std::mdspan<const floatx, std::dims<2>, std::layout_stride> src
+)
+{
+  const int m = static_cast<int>(dst.extent(0));
+  const int n = static_cast<int>(dst.extent(1));
+  const int k = static_cast<int>(src.extent(1));
+  int m_full = (m / 8) * 8;
+  int n_full = (n / 8) * 8;
+
+  if (m_full > 0 && n_full > 0)
+  {
+    const int nc_cap = n_full < GEMM_NC ? n_full : GEMM_NC;
+    fixed_multiarray<float, 3> Ap_full(m_full / 8, k, 8);
+    fixed_multiarray<float, 3> Bp_block(nc_cap / 8, k, 8);
+
+    /*
+     * For both src and mat, group every 8 rows into a panel:
+     *
+     *  src (m x k)           mat (n x k)           dst (m x n)
+     * +-------------+       +-------------+       +-------------+
+     * | 8 rows (A0) |--+    | 8 rows (B0) |--+    |             |
+     * +-------------+  |    +-------------+  |    |   ib x jb   |
+     * | 8 rows (A1) |  |    | 8 rows (B1) |  |    |    tiles    |
+     * +-------------+  |    +-------------+  |    |             |
+     * | 8 rows (A2) |  |    | 8 rows (B2) |  |    |             |
+     * +-------------+  |    +-------------+  |    |             |
+     * |    ...      |  V    |    ...      |  V    |             |
+     * +-------------+       +-------------+       +-------------+
+     * (m_full rows)         (n_full rows)
+     *
+     * Then transpose all the panels to column-major:
+     *
+     * original:
+     * Ra: [aa ab ac ad ae af ag ah ai aj ak al am an ao]
+     * Rb: [ba bb bc bd be bf bg bh bi bj bk bl bm bn bo]
+     * Rc: [ca cb cc cd ce cf cg ch ci cj ck cl cm cn co]
+     * Rd: [da db dc dd de df dg dh di dj dk dl dm dn do]
+     * Re: [ea eb ec ed ee ef eg eh ei ej ek el em en eo]
+     * Rf: [fa fb fc fd fe ff fg fh fi fj fk fl fm fn fo]
+     * Rg: [ga gb gc gd ge gf gg gh gi gj gk gl gm gn go]
+     * Rh: [ha hb hc hd he hf hg hh hi hj hk hl hm hn ho]
+     *
+     * packed:
+     * Ra: [aa ba ca da ea fa ga ha]
+     * Rb: [ab bb cb db eb fb gb hb]
+     * Rc: [ac bc cc dc ec fc gc hc]
+     * Rd: [ad bd cd dd ed fd gd hd]
+     * Re: [ae be ce de ee fe ge he]
+     * Rf: [af bf cf df ef ff gf hf]
+     * Rg: [ag bg cg dg eg fg gg hg]
+     * Rh: [ah bh ch dh eh fh gh hh]
+     * Ri: [ai bi ci di ei fi gi hi]
+     * Rj: [aj bj cj dj ej fj gj hj]
+     * Rk: [ak bk ck dk ek fk gk hk]
+     * Rl: [al bl cl dl el fl gl hl]
+     * Rm: [am bm cm dm em fm gm hm]
+     * Rn: [an bn cn dn en fn gn hn]
+     * Ro: [ao bo co do eo fo go ho]
+     */
+
+    pack_all_fpx(Ap_full.view(), src);
+
+    for (int jc = 0; jc < n_full; jc += GEMM_NC)
+    {
+      int nc = n_full - jc;
+      if (nc > GEMM_NC) nc = GEMM_NC;
+
+      auto mat_block = std::submdspan(mat, std::pair{jc, jc + nc}, std::full_extent);
+      pack_all_fpx(Bp_block.view(), mat_block);
+
+      auto dst_block = std::submdspan(dst, std::full_extent, std::pair{jc, jc + nc});
+      gemm_fpx_compute_block(dst_block, Ap_full.view(), Bp_block.view(), m_full, nc, k);
+    }
+  }
+
+  // Remainder: leftover rows (full width) + leftover columns (remaining
+  // height only, so the (m_full:m, n_full:n) corner isn't done twice)
+  if (m_full < m)
+  {
+    gemm_fpx_scalar(scheduler, token,
+      std::submdspan(dst, std::pair{m_full, m}, std::full_extent), mat,
+      std::submdspan(src, std::pair{m_full, m}, std::full_extent)
+    );
+  }
+  if (n_full < n && m_full > 0)
+  {
+    gemm_fpx_scalar(scheduler, token,
       std::submdspan(dst, std::pair{0, m_full}, std::pair{n_full, n}),
       std::submdspan(mat, std::pair{n_full, n}, std::full_extent),
       std::submdspan(src, std::pair{0, m_full}, std::full_extent)
@@ -3416,7 +3540,6 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
   int hdim = dim / vc->n_heads;
   int mlp_dim = vc->mlp_dim;
   std::stop_token token = interrupted_source.get_token();
-
   /* patch embedding */
 
   /* iterate over all the patch.
@@ -3494,9 +3617,11 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
 
     /* QKV projections */
     if (!quant) {
-      gemm_fpx(vb->xq.view(), layer.wq.fpx, vb->x.view());
-      gemm_fpx(vb->xk.view(), layer.wk.fpx, vb->x.view());
-      gemm_fpx(vb->xv.view(), layer.wv.fpx, vb->x.view());
+      ex::simple_counting_scope qkv_scope;
+      gemm_fpx(scheduler, qkv_scope.get_token(), vb->xq.view(), layer.wq.fpx, vb->x.view());
+      gemm_fpx(scheduler, qkv_scope.get_token(), vb->xk.view(), layer.wk.fpx, vb->x.view());
+      gemm_fpx(scheduler, qkv_scope.get_token(), vb->xv.view(), layer.wv.fpx, vb->x.view());
+      ex::sync_wait(qkv_scope.join());
     } else {
       quantize_acts(vb->x_i8.view(), vb->xsc.data(), vb->x.view());
       gemm_int8(vb->xq.view(), layer.wq.i8.q, layer.wq.i8.scales,
