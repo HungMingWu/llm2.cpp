@@ -3415,6 +3415,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
   int ksize = (img_px / vc->psize) / side;
   int hdim = dim / vc->n_heads;
   int mlp_dim = vc->mlp_dim;
+  std::stop_token token = interrupted_source.get_token();
 
   /* patch embedding */
 
@@ -3424,7 +3425,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
    * (oy, ox) is walked as one flat index, a hand-written `collapse(2)`, so
    * compilers without the clause (MSVC) also split the grid per patch
    * instead of per row. */
-  auto patch = [=]() {
+  auto patch_embedding_sender = [=]() {
     return ex::schedule(scheduler) | ex::bulk(ex::par, npatch, [=](size_t pi) noexcept {
       int oy = pi / ppi;
       int ox = pi - oy * ppi;
@@ -3450,9 +3451,13 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
       }
     });
   }();
-  ex::sync_wait(patch);
+  auto result = ex::sync_wait(
+     exec::sequence(
+       patch_embedding_sender,
+       stop_checkpoint(token)
+     ));
 
-  if (is_interrupted())
+  if (!result)
     return 1;
 
   /* position embedding */
@@ -3475,7 +3480,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
 
   if (is_interrupted())
     return 1;
-  std::stop_token token = interrupted_source.get_token();
+
   /* encoder layers */
   for (const auto &layer : enc.layers) {
     auto result = ex::sync_wait(
@@ -3576,14 +3581,13 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
     if (is_interrupted())
       return 1;
 
-    for (int i = 0; i < npatch; i++) {
-      for (int j = 0; j < dim; j++) {
-        vb->resid[i, j] = vb->x[i, j];
-      }
-    }
-
-    ex::sync_wait(layernorm(scheduler, vb->x.view(), vb->x.view(), layer.n2, layer.n2_b, vc->eps));
-    if (is_interrupted())
+    result = ex::sync_wait(
+	exec::sequence(
+	  copyTo(scheduler, vb->resid.view(), vb->x.view()),
+          layernorm(scheduler, vb->x.view(), vb->x.view(), layer.n2, layer.n2_b, vc->eps),
+	  stop_checkpoint(token)
+	));
+    if (!result)
       return 1;
 
     /* x @ fc1 = mlp_h */
