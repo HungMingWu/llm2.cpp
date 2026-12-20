@@ -2293,12 +2293,13 @@ static inline int gqa_head_of(int hk, int n_heads, int nkv) {
  * kc[hk, t, :], where hk is the corresponding KV head. Both att[h, t]
  * and kc[hk, t, :] index tokens relative to the start of the window.
  */
-static void att_scores_gqa(std::mdspan<floatx, std::dims<2>> att,
-                           std::mdspan<const floatx, std::dims<2>> xq,
-                           std::mdspan<const floatx, std::dims<3>, std::layout_stride> kc,
-                           int nkv, int n_heads, int hdim) {
-
-  for (int hk = 0; hk < nkv; hk++) {
+static ex::sender auto att_scores_gqa(
+  ex::task_scheduler scheduler,
+  std::mdspan<floatx, std::dims<2>> att,
+  std::mdspan<const floatx, std::dims<2>> xq,
+  std::mdspan<const floatx, std::dims<3>, std::layout_stride> kc,
+  int nkv, int n_heads, int hdim) {
+  return ex::schedule(scheduler) | ex::bulk(ex::par, nkv, [=](int hk) noexcept {
     const int h_begin = gqa_head_of(hk, n_heads, nkv);
     const int h_end = gqa_head_of(hk + 1, n_heads, nkv);
 
@@ -2309,7 +2310,7 @@ static void att_scores_gqa(std::mdspan<floatx, std::dims<2>> att,
         att[h, t] = gemv_fpx_row(krow, std::span(&xq[h, 0], hdim));
       }
     }
-  }
+  });
 }
 
 /* output dims per task: 16 floats is exactly one 64 byte line in fp32, so the
@@ -2321,15 +2322,16 @@ static void att_scores_gqa(std::mdspan<floatx, std::dims<2>> att,
  * weighted by att[h, t]. The attention scores and values start at the
  * first token of the current window.
  */
-static void att_values_gqa(floatx *RESTRICT xo, std::mdspan<const floatx, std::dims<2>> att,
-                           std::mdspan<const floatx, std::dims<3>, std::layout_stride> vc,
-                           int nkv, int n_heads, int hdim) {
+static ex::sender auto att_values_gqa(
+  ex::task_scheduler scheduler,
+  floatx *RESTRICT xo, std::mdspan<const floatx, std::dims<2>> att,
+  std::mdspan<const floatx, std::dims<3>, std::layout_stride> vc,
+  int nkv, int n_heads, int hdim) {
   const size_t attlen = att.extent(1);
   int ntile = (hdim + GQA_TD - 1) / GQA_TD;
   int ntask = nkv * ntile;
-  int idx;
 
-  for (idx = 0; idx < ntask; idx++) {
+  return ex::schedule(scheduler) | ex::bulk(ex::par, ntask, [=](int idx) noexcept {
     int hk = idx / ntile;
     int d0 = (idx - hk * ntile) * GQA_TD;
     int h0 = gqa_head_of(hk, n_heads, nkv);
@@ -2416,7 +2418,7 @@ static void att_values_gqa(floatx *RESTRICT xo, std::mdspan<const floatx, std::d
         }
       }
     }
-  }
+  });
 }
 
 // A decent GEMM kernel implementation, I pretty much vibe-coded this part :D
@@ -3908,15 +3910,17 @@ forward_text_decode(ex::task_scheduler scheduler,
     /* Reuse each key or value row across the query heads in its KV group.
      * The key view selects [spos, pos + 1) and keeps the cache's head stride. */
     const auto window = std::pair{spos, pos + 1};
-    att_scores_gqa(att, xq,
-                   std::submdspan(keys, std::full_extent, window, std::full_extent),
-                   nkv, n_heads, hdim);
-
-    ex::sync_wait(att_normalize(scheduler, att, asc, tc->sc_att));
-
-    att_values_gqa(tb->xo.data(), att,
-                   std::submdspan(values, std::full_extent, window, std::full_extent),
-                   nkv, n_heads, hdim);
+    ex::sync_wait(exec::sequence(
+      att_scores_gqa(
+        scheduler, att, xq,
+        std::submdspan(keys, std::full_extent, window, std::full_extent),
+        nkv, n_heads, hdim),
+      att_normalize(scheduler, att, asc, tc->sc_att),
+      att_values_gqa(
+        scheduler, tb->xo.data(), att,
+        std::submdspan(values, std::full_extent, window, std::full_extent),
+        nkv, n_heads, hdim)
+    ));
 
     if (is_interrupted())
       return 1;
