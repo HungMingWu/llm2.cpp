@@ -3788,6 +3788,21 @@ make_qkv_int8_sender(ex::task_scheduler scheduler, TextBuffer *tb, const TextDec
     });
 }
 
+static ex::sender auto
+make_qk_normalization_sender(ex::task_scheduler scheduler,
+                             std::mdspan<floatx, std::dims<2>> xq,
+                             std::mdspan<floatx, std::dims<2>> xk,
+                             const TextDecoderLayer &layer, const TextConfig &tc)
+{
+  auto normalize = ex::when_all(
+    rmsnorm(scheduler, xq, xq, layer.nq, tc.eps),
+    rmsnorm(scheduler, xk, xk, layer.nk, tc.eps)
+  );
+  using Sender = exec::variant_sender<decltype(normalize), decltype(ex::just())>;
+  if (!tc.qk_norm) return Sender{ex::just()};
+  return Sender{std::move(normalize)};
+}
+
 int
 forward_text_decode(ex::task_scheduler scheduler,
   TextDecoder *dec, TextBuffer *tb, int pos, bool do_logit, bool quant
@@ -3819,6 +3834,7 @@ forward_text_decode(ex::task_scheduler scheduler,
   if (!result) return 1;
 
   std::mdspan x(tb->x.data(), 1, dim);
+  std::mdspan resid(tb->resid.data(), 1, dim);
   std::mdspan xq(tb->xq.data(), n_heads, hdim);
   std::mdspan xk(tb->xk.data(), nkv, hdim);
 
@@ -3827,51 +3843,21 @@ forward_text_decode(ex::task_scheduler scheduler,
          std::views::iota(0), dec->layers, tc->swa
        ))
   {
-    memcpy(tb->resid.data(), tb->x.data(), dim * sizeof(floatx));
-
-    ex::sync_wait(rmsnorm(scheduler, x, x, layer.n1, tc->eps));
-    if (is_interrupted()) return 1;
-
-    /* the attention block. q, k and v are independent and share the same
-     * activation vector, so they run as one fused gemv: a single parallel
-     * region, one pass over x, and enough rows to keep every thread busy on
-     * the tiny k/v projections. */
-    ex::sender auto qkv_projection = ex::schedule(scheduler)
-    | ex::let_value([=]() {
-        return quant ? make_qkv_int8_sender(scheduler, tb, layer, dim)
-                     : make_qkv_fpx_sender(scheduler, tb, layer);
-      });
-    using qk_normalization_sender = exec::function<void(
-      ex::task_scheduler, TextBuffer *, const TextDecoderLayer *, int, int, int, float)>;
-    ex::sender auto qk_normalization = ex::schedule(scheduler) | ex::let_value([=] {
-      if (tc->qk_norm) {
-        return qk_normalization_sender(
-          ex::task_scheduler(scheduler), tb, &layer, n_heads, nkv, hdim, tc->eps,
-          [](ex::task_scheduler scheduler, TextBuffer *tb, const TextDecoderLayer *layer,
-             int n_heads, int nkv, int hdim, float epsilon) {
-            std::mdspan xq(tb->xq.data(), n_heads, hdim);
-            std::mdspan xk(tb->xk.data(), nkv, hdim);
-            return ex::when_all(
-              // Query RMSNorm
-              rmsnorm(scheduler, xq, xq, layer->nq, epsilon),
-              // Key RMSNorm
-              rmsnorm(scheduler, xk, xk, layer->nk, epsilon)
-            );
-          });
-      }
-      return qk_normalization_sender(
-        ex::task_scheduler(scheduler), tb, &layer, n_heads, nkv, hdim, tc->eps,
-        [](ex::task_scheduler, TextBuffer *, const TextDecoderLayer *, int, int, int, float) {
-          return ex::just();
-        });
+    /* Defer INT8 quantization until the input has been normalized. */
+    ex::sender auto qkv_projection = ex::just() | ex::let_value([=, &layer] {
+      return quant ? make_qkv_int8_sender(scheduler, tb, layer, dim)
+                   : make_qkv_fpx_sender(scheduler, tb, layer);
     });
-    ex::sender auto seq = exec::sequence(
-      qkv_projection,
+
+    result = ex::sync_wait(exec::sequence(
+      copyTo(scheduler, resid, x),
+      rmsnorm(scheduler, x, x, layer.n1, tc->eps),
       stop_checkpoint(token),
-      qk_normalization,
+      std::move(qkv_projection),
+      stop_checkpoint(token),
+      make_qk_normalization_sender(scheduler, xq, xk, layer, *tc),
       stop_checkpoint(token)
-    );
-    auto result = ex::sync_wait(seq);
+    ));
     if (!result) return 1;
 
     floatx *cfreqs = sliding ? tb->cs_slid.data() : tb->cs_full.data();
