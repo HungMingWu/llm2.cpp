@@ -151,6 +151,7 @@
 #include <utility>
 #include <vector>
 #include <variant>
+#include <exception>
 #include <stdexec/execution.hpp>
 #include <exec/sequence.hpp>
 #include <exec/static_thread_pool.hpp>
@@ -3166,13 +3167,15 @@ static auto rope_freqs(floatx *slid, floatx *full, int hdim, int stride,
 /**
  * apply RoPE in place to `n` vectors of `hdim` values laid out back to
  * back. Each frequency row contains interleaved cosine and sine values.
- * A single frequency row is shared by all vectors during decode.
- * `scale` is folded into the result.
+ * Rows are ordered by head, then token. Each head reuses the same
+ * frequency rows (one token during decode). Scale is folded into the result.
  */
-static void rope_apply(std::mdspan<floatx, std::dims<2>> x,
-                       std::mdspan<const floatx, std::dims<2>> freqs, float scale) {
-  for (size_t v = 0; v < x.extent(0); v++) {
-    const size_t freq_row = freqs.extent(0) == 1 ? 0 : v;
+static ex::sender auto rope_apply(
+  ex::task_scheduler scheduler,
+  std::mdspan<floatx, std::dims<2>> x,
+  std::mdspan<const floatx, std::dims<2>> freqs, float scale) {
+  return ex::schedule(scheduler) | ex::bulk(ex::par, x.extent(0), [=](size_t v) noexcept {
+    const size_t freq_row = v % freqs.extent(0);
 
     for (int d = 0; d < x.extent(1) / 2; d++) {
       float cfr = (float)freqs[freq_row, 2 * d];
@@ -3183,7 +3186,7 @@ static void rope_apply(std::mdspan<floatx, std::dims<2>> x,
       x[v, d] = (floatx)((a * cfr - b * sfr) * scale);
       x[v, d + x.extent(1) / 2] = (floatx)((a * sfr + b * cfr) * scale);
     }
-  }
+  });
 }
 
 /* */
@@ -3420,8 +3423,9 @@ prepare_longimage(
 
 NO_FAST_MATH_BEGIN;
 
+template <class DstLayout>
 static ex::sender auto copyTo(ex::task_scheduler scheduler,
-                              std::mdspan<floatx, std::dims<2>> dst,
+                              std::mdspan<floatx, std::dims<2>, DstLayout> dst,
                               std::mdspan<const floatx, std::dims<2>> src)
 {
   return ex::schedule(scheduler) | ex::then([=] {
@@ -3837,6 +3841,8 @@ forward_text_decode(ex::task_scheduler scheduler,
   std::mdspan resid(tb->resid.data(), 1, dim);
   std::mdspan xq(tb->xq.data(), n_heads, hdim);
   std::mdspan xk(tb->xk.data(), nkv, hdim);
+  std::mdspan xv(tb->xv.data(), nkv, hdim);
+  auto xg = std::submdspan(tb->xg.view(), std::pair{0, 1}, std::full_extent);
 
   /* forward all the layers */
   for (auto [l, layer, sliding] : std::views::zip(
@@ -3849,40 +3855,10 @@ forward_text_decode(ex::task_scheduler scheduler,
                    : make_qkv_fpx_sender(scheduler, tb, layer);
     });
 
-    result = ex::sync_wait(exec::sequence(
-      copyTo(scheduler, resid, x),
-      rmsnorm(scheduler, x, x, layer.n1, tc->eps),
-      stop_checkpoint(token),
-      std::move(qkv_projection),
-      stop_checkpoint(token),
-      make_qk_normalization_sender(scheduler, xq, xk, layer, *tc),
-      stop_checkpoint(token)
-    ));
-    if (!result) return 1;
-
-    floatx *cfreqs = sliding ? tb->cs_slid.data() : tb->cs_full.data();
-
-    /* apply RoPE to queries & keys */
-    std::mdspan freqs(cfreqs, 1, hdim);
-    rope_apply(xq, freqs, 1.0f);
-    rope_apply(xk, freqs, 1.0f);
-    if (is_interrupted()) return 1;
-
     auto keys = std::submdspan(tb->kvc.view(), l, 0, std::full_extent, std::full_extent, std::full_extent);
     auto values = std::submdspan(tb->kvc.view(), l, 1, std::full_extent, std::full_extent, std::full_extent);
 
-    /* write to kvc */
-    std::mdspan xk(tb->xk.data(), nkv, hdim);
-    std::mdspan xv(tb->xv.data(), nkv, hdim);
-    for (int h = 0; h < nkv; h++) {
-      auto xk_head = std::submdspan(keys, h, pos, std::full_extent);
-      auto xv_head = std::submdspan(values, h, pos, std::full_extent);
-      for (size_t i = 0; i < hdim; i++) {
-        xk_head[i] = xk[h, i];
-        xv_head[i] = xv[h, i];
-      }
-    }
-    if (is_interrupted()) return 1;
+    std::mdspan freqs(sliding ? tb->cs_slid.data() : tb->cs_full.data(), 1, hdim);
 
     /* sliding-window (true) or full attention (false)? */
     bool loc_att = sliding && pos >= tc->slide;
@@ -3896,26 +3872,12 @@ forward_text_decode(ex::task_scheduler scheduler,
     /* Reuse each key or value row across the query heads in its KV group.
      * The key view selects [spos, pos + 1) and keeps the cache's head stride. */
     const auto window = std::pair{spos, pos + 1};
-    ex::sync_wait(exec::sequence(
-      att_scores_gqa(
-        scheduler, att, xq,
-        std::submdspan(keys, std::full_extent, window, std::full_extent),
-        nkv, n_heads, hdim),
-      att_normalize(scheduler, att, asc, tc->sc_att),
-      att_values_gqa(
-        scheduler, tb->xo.data(), att,
-        std::submdspan(values, std::full_extent, window, std::full_extent),
-        nkv, n_heads, hdim)
-    ));
 
-    if (is_interrupted())
-      return 1;
- 
     /* output projection maps xo back to x
      * x (dim,) = xo (hdim,) @ wo^T (hdim, dim) */
     using output_projection_sender =
       exec::function<void(ex::task_scheduler, TextBuffer *, const TextDecoderLayer *, int)>;
-    ex::sender auto output_projection = ex::schedule(scheduler) | ex::let_value([=] {
+    ex::sender auto output_projection = ex::schedule(scheduler) | ex::let_value([=, &layer] {
       if (quant) {
         return output_projection_sender(
           ex::task_scheduler(scheduler), tb, &layer, q_sz,
@@ -3935,49 +3897,24 @@ forward_text_decode(ex::task_scheduler scheduler,
           return gemv_fpx(scheduler, std::span<floatx>(tb->x), layer->wo.fpx, tb->xo.data());
         });
     });
-    ex::sync_wait(output_projection);
-    if (is_interrupted()) return 1;
 
-    if (tc->mlp_pre) {
-      /* gemma 2/3: post-norm on attention output */
-      ex::sync_wait(rmsnorm(scheduler, x, x, layer.n2, tc->eps));
-    }
-    if (is_interrupted()) return 1;
+    /* Gemma 2/3 normalize the attention output before the residual add. */
+    auto post_norm = rmsnorm(scheduler, x, x, layer.n2, tc->eps);
+    using PostNorm = exec::variant_sender<decltype(post_norm), decltype(ex::just())>;
 
-    /* combine the residual stream */
-    for (int d = 0; d < dim; d++)
-    {
-      /* Sometimes the residual stream accumulates huge values on certain
-       * channels, especially in pretrained/bigger models (Sun et al., 2024,
-       * https://arxiv.org/abs/2402.17762). It works fine in fp32 or bf16, but
-       * it can easily overflow fp16 and become inf, causing all the activations
-       * turning into nan after the next RMSNorm, so we need to clamp it. */
+    /* Clamp large residuals to avoid FP16 overflow before the next RMSNorm
+     * (Sun et al., 2024, https://arxiv.org/abs/2402.17762). */
+    ex::sender auto add_residual = ex::just() | ex::then([x, resid] noexcept {
+      for (size_t d = 0; d < x.extent(1); ++d) {
+        x[0, d] = std::clamp<floatx>(x[0, d] + resid[0, d], -FLOATX_MAX, FLOATX_MAX);
+      }
+    });
 
-      /* NOTE: Actually this should never trigger now since I added activation
-       * scalers afterwards (see export.py), the clamp here is more of a
-       * last-resort safety net. */
-
-      tb->x[d] = std::clamp<floatx>(tb->x[d] + tb->resid[0, d], -FLOATX_MAX, FLOATX_MAX);
-    }
-    if (is_interrupted()) return 1;
-
-    memcpy(tb->resid.data(), tb->x.data(), dim * sizeof(floatx));
-
-    /* pre feedforward RMSNorm */
-    if (tc->mlp_pre) {
-      ex::sync_wait(rmsnorm(scheduler, x, x, layer.n3, tc->eps));
-    } else {
-      /* gemma 1: n2 is exactly pre MLP norm */
-      ex::sync_wait(rmsnorm(scheduler, x, x, layer.n2, tc->eps));
-    }
-    if (is_interrupted()) return 1;
-
-    /* MLP feedforward layer (SwiGLU-style). gate and up are independent and
-     * share x, so they run as one fused gemv like q/k/v above. */
+    /* Gate and up projections share the normalized input. */
     using mlp_projection_sender =
       exec::function<void(ex::task_scheduler, TextBuffer *, const TextDecoderLayer *, int)>;
     ex::sender auto mlp_projection = ex::schedule(scheduler)
-    | ex::let_value([=] {
+      | ex::let_value([=, &layer] {
         if (quant) {
           return mlp_projection_sender(
             ex::task_scheduler(scheduler), tb, &layer, dim,
@@ -4000,15 +3937,8 @@ forward_text_decode(ex::task_scheduler scheduler,
             );
           });
       });
-    ex::sync_wait(mlp_projection);
-    if (is_interrupted()) return 1;
 
-    /* GELU gate, fused with the up projection (xg * xu) */
-    std::mdspan xg = std::submdspan(tb->xg.view(), std::pair { 0, 1 }, std::full_extent);
-    ex::sync_wait(gelu(scheduler, xg, xg, NULL, tb->xu.data()));
-    if (is_interrupted()) return 1;
-
-    ex::sender auto mlp_down_projection = ex::schedule(scheduler) | ex::let_value([=] {
+    ex::sender auto mlp_down_projection = ex::schedule(scheduler) | ex::let_value([=, &layer] {
       using sender_type =
         exec::function<void(ex::task_scheduler, TextBuffer *, const TextDecoderLayer *, int)>;
       if (quant) {
@@ -4030,21 +3960,53 @@ forward_text_decode(ex::task_scheduler scheduler,
           return gemv_fpx(scheduler, std::span<floatx>(tb->x), layer->w3.fpx, tb->xg.data());
         });
     });
-    ex::sync_wait(mlp_down_projection);
-    if (is_interrupted()) return 1;
 
-    /* post feedforward RMSNorm */
-    if (tc->mlp_pst)
-    {
-      ex::sync_wait(rmsnorm(scheduler, x, x, layer.n4, tc->eps));
-    }
-    if (is_interrupted()) return 1;
-
-    /* second residual */
-    for (int d = 0; d < dim; d++)
-    {
-      tb->x[d] = std::clamp<floatx>(tb->x[d] + tb->resid[0, d], -FLOATX_MAX, FLOATX_MAX);
-    }
+    result = ex::sync_wait(exec::sequence(
+      copyTo(scheduler, resid, x),
+      rmsnorm(scheduler, x, x, layer.n1, tc->eps),
+      stop_checkpoint(token),
+      std::move(qkv_projection),
+      stop_checkpoint(token),
+      make_qk_normalization_sender(scheduler, xq, xk, layer, *tc),
+      stop_checkpoint(token),
+      ex::when_all(
+        rope_apply(scheduler, xq, freqs, 1.0f),
+        rope_apply(scheduler, xk, freqs, 1.0f)
+      ),
+      ex::when_all(
+        copyTo(scheduler, std::submdspan(keys, std::full_extent, pos, std::full_extent), xk),
+        copyTo(scheduler, std::submdspan(values, std::full_extent, pos, std::full_extent), xv)
+      ),
+      stop_checkpoint(token),
+      att_scores_gqa(
+        scheduler, att, xq,
+        std::submdspan(keys, std::full_extent, window, std::full_extent),
+        nkv, n_heads, hdim),
+      att_normalize(scheduler, att, asc, tc->sc_att),
+      att_values_gqa(
+        scheduler, tb->xo.data(), att,
+        std::submdspan(values, std::full_extent, window, std::full_extent),
+        nkv, n_heads, hdim),
+      stop_checkpoint(token),
+      std::move(output_projection),
+      tc->mlp_pre ? PostNorm{std::move(post_norm)} : PostNorm{ex::just()},
+      stop_checkpoint(token),
+      add_residual,
+      copyTo(scheduler, resid, x),
+      /* Pre-MLP RMSNorm uses n2 for Gemma 1 and n3 for Gemma 2/3. */
+      rmsnorm(scheduler, x, x, tc->mlp_pre ? layer.n3 : layer.n2, tc->eps),
+      stop_checkpoint(token),
+      std::move(mlp_projection),
+      stop_checkpoint(token),
+      gelu(scheduler, xg, xg, nullptr, tb->xu.data()),
+      stop_checkpoint(token),
+      std::move(mlp_down_projection),
+      stop_checkpoint(token),
+      tc->mlp_pst ? PostNorm{rmsnorm(scheduler, x, x, layer.n4, tc->eps)} : PostNorm{ex::just()},
+      stop_checkpoint(token),
+      add_residual
+    ));
+    if (!result) return 1;
     if (is_interrupted()) return 1;
   }
 
@@ -4145,13 +4107,16 @@ forward_decoder_chunk(
   if (!result) return 1;
 
   floatx asc = (floatx)(1.0f / sqrtf((float)tc->q_scale));
-
+  std::mdspan resid(tb->resid.data(), ntok, dim);
   for (const auto &[l, layer] : std::views::enumerate(dec->layers))
   {
-    memcpy(tb->resid.data(), tb->x.data(), ntok * dim * sizeof(floatx));
-
-    ex::sync_wait(rmsnorm(scheduler, x, x, layer.n1, tc->eps));
-    if (is_interrupted()) return 1;
+    result = ex::sync_wait(
+      exec::sequence(
+	copyTo(scheduler, resid, x),
+	rmsnorm(scheduler, x, x, layer.n1, tc->eps),
+	stop_checkpoint(token)
+      ));
+    if (!result) return 1;
 
     /* the attention block */
 
@@ -4160,63 +4125,69 @@ forward_decoder_chunk(
       ex::sync_wait(quantize_acts(scheduler, std::mdspan(tb->x_i8.data(), ntok, dim), tb->xsc.data(), x));
     }
 
-    /* Project Q, K and V one head at a time, in blocks of up to 128 tokens.
-     * Each output token row depends only on the matching row of x. */
-    int  h;
-
+    /* Each projection writes a distinct head and token range. */
+    int h;
     std::mdspan xq(tb->xq.data(), n_heads, ntok, hdim);
     std::mdspan xk(tb->xk.data(), nkv, ntok, hdim);
     std::mdspan xv(tb->xv.data(), nkv, ntok, hdim);
-    const int rblock = 128;
-    auto project_head = [&](const QTensor &weights, std::mdspan<floatx, std::dims<3>> dst, int head) {
-      const int first_row = head * hdim;
-      for (int t0 = 0; t0 < ntok; t0 += rblock) {
-        const int tn = std::min(rblock, ntok - t0);
-        const auto tokens = std::pair{t0, t0 + tn};
 
-        /* dst[head, t0:t0+tn, :] = x[t0:t0+tn, :] @ weights[head]^T,
-         * with shapes (tn, hdim) = (tn, dim) @ (hdim, dim)^T.
-         * weights[head] denotes the hdim weight rows for this head. */
-        auto dst_view = std::submdspan(dst, head, tokens, std::full_extent);
-        if (!quant) {
-          const auto rows = std::pair{first_row, first_row + hdim};
-          ex::sync_wait(gemm_fpx(scheduler, dst_view,
-                                 std::submdspan(weights.fpx, rows, std::full_extent),
-                                 std::submdspan(x, tokens, std::full_extent)));
-        } else {
-          const auto rows = std::pair{first_row, first_row + hdim};
-          auto weights_view = std::submdspan(weights.i8.q, rows, std::full_extent);
-          std::mdspan x_i8_view(tb->x_i8.data() + (size_t)t0 * dim, tn, dim);
-          ex::sync_wait(gemm_int8(
-            scheduler, dst_view, weights_view, weights.i8.scales + first_row,
-            x_i8_view, tb->xsc.data() + t0));
-        }
-      }
+    // spawn requires senders without error completions.
+    auto submit = [](auto scope_token, auto work) {
+      auto on_error = ex::upon_error([](auto) noexcept { std::terminate(); });
+      ex::spawn(std::move(work) | std::move(on_error), scope_token);
     };
 
-    for (int head = 0; head < n_heads; head++)
-      project_head(layer.wq, xq, head);
-    for (int head = 0; head < nkv; head++)
-      project_head(layer.wk, xk, head);
-    for (int head = 0; head < nkv; head++)
-      project_head(layer.wv, xv, head);
+    auto qkv_projection = with_counting_scope(scheduler, [&](auto &scope) {
+      return ex::just() | ex::then([&, scope_token = scope.get_token()] {
+        auto project = [&](const QTensor &weights, std::mdspan<floatx, std::dims<3>> dst) {
+          constexpr int rblock = 128;
+          for (int head = 0; head < dst.extent(0); ++head) {
+            const int first_row = head * hdim;
+            const auto rows = std::pair{first_row, first_row + hdim};
+            for (int t0 = 0; t0 < ntok; t0 += rblock) {
+              const int tn = std::min(rblock, ntok - t0);
+              const auto tokens = std::pair{t0, t0 + tn};
+              auto dst_view = std::submdspan(dst, head, tokens, std::full_extent);
+              if (!quant) {
+                submit(scope_token, gemm_fpx(
+                  scheduler, dst_view,
+                  std::submdspan(weights.fpx, rows, std::full_extent),
+                  std::submdspan(x, tokens, std::full_extent)));
+              } else {
+                std::mdspan x_i8_view(tb->x_i8.data() + (size_t)t0 * dim, tn, dim);
+                submit(scope_token, gemm_int8(
+                  scheduler, dst_view,
+                  std::submdspan(weights.i8.q, rows, std::full_extent),
+                  weights.i8.scales + first_row, x_i8_view, tb->xsc.data() + t0));
+              }
+            }
+          }
+        };
+        project(layer.wq, xq);
+        project(layer.wk, xk);
+        project(layer.wv, xv);
+      });
+    });
+    ex::sync_wait(std::move(qkv_projection));
     if (is_interrupted())
       return 1;
 
     /* Optionally RMS-normalize each Q/K token row over hdim. */
     if (tc->qk_norm)
     {
-      int h;
-      for (h = 0; h < n_heads; h++)
-      {
-        auto xq_ = std::submdspan(xq, h, std::full_extent, std::full_extent);
-        ex::sync_wait(rmsnorm(scheduler, xq_, xq_, layer.nq, tc->eps));
-      }
-      for (h = 0; h < nkv; h++)
-      {
-        auto xk_ = std::submdspan(xk, h, std::full_extent, std::full_extent);
-	ex::sync_wait(rmsnorm(scheduler, xk_, xk_, layer.nk, tc->eps));
-      }
+      auto qk_normalization = with_counting_scope(scheduler, [&](auto &scope) {
+        return ex::just() | ex::then([&, scope_token = scope.get_token()] {
+          auto normalize = [&](auto heads, const floatx *weights) {
+            for (size_t h = 0; h < heads.extent(0); ++h) {
+              auto rows = std::submdspan(heads, h, std::full_extent, std::full_extent);
+              submit(scope_token, rmsnorm(scheduler, rows, rows, weights, tc->eps));
+            }
+          };
+          normalize(xq, layer.nq);
+          normalize(xk, layer.nk);
+        });
+      });
+      ex::sync_wait(std::move(qk_normalization));
     }
     if (is_interrupted()) return 1;
 
@@ -4226,13 +4197,12 @@ forward_decoder_chunk(
     /* Apply RoPE to Q/K and multiply Q by asc = 1 / sqrt(q_scale).
      * Scaling Q here avoids scaling the attention score matrices later. */
     std::mdspan freqs(cfreqs, ntok, hdim);
-    for (h = 0; h < n_heads; h++) {
-      rope_apply(std::submdspan(xq, h, std::full_extent, std::full_extent), freqs, (float)asc);
-    }
-    for (h = 0; h < nkv; h++) {
-      rope_apply(std::submdspan(xk, h, std::full_extent, std::full_extent), freqs, 1.0f);
-    }
-    
+    std::mdspan q_rows(xq.data_handle(), xq.extent(0) * xq.extent(1), hdim);
+    std::mdspan k_rows(xk.data_handle(), xk.extent(0) * xk.extent(1), hdim);
+    ex::sync_wait(ex::when_all(
+      rope_apply(scheduler, q_rows, freqs, (float)asc),
+      rope_apply(scheduler, k_rows, freqs, 1.0f)
+    ));
     if (is_interrupted()) return 1;
 
     auto keys = std::submdspan(tb->kvc.view(), l, 0, std::full_extent, std::full_extent, std::full_extent);
