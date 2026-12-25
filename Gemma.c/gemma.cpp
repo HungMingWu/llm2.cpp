@@ -2106,14 +2106,23 @@ static ex::sender auto rmsnorm(
   ex::task_scheduler scheduler,
   std::mdspan<floatx, std::dims<2>> output, std::mdspan<const floatx, std::dims<2>> input,
   const floatx* weights, float epsilon) {
-  return ex::schedule(scheduler) | ex::bulk(ex::par, input.extent(0), [=](size_t row) noexcept {
+  auto normalize_row = [=](size_t row) noexcept {
     float sum_squares = 0.0f;
+    const floatx* row_ptr = &input[row, 0];
     for (size_t i = 0; i < input.extent(1); i++)
-        sum_squares += (float)input[row, i] * (float)input[row, i];
+        sum_squares += (float)row_ptr[i] * (float)row_ptr[i];
     float inverse_rms = 1.0f / sqrtf(sum_squares / (float)input.extent(1) + epsilon);
     for (size_t i = 0; i < input.extent(1); i++)
         output[row, i] = (weights ? (weights[i] + 1) : 1.0f) * (inverse_rms * input[row, i]);
-  });
+  };
+
+  auto single = [normalize_row]() noexcept { normalize_row(0); };
+  using Sender = exec::variant_sender<
+    decltype(ex::schedule(scheduler) | ex::then(single)),
+    decltype(ex::schedule(scheduler) | ex::bulk(ex::par, input.extent(0), normalize_row))>;
+  if (input.extent(0) == 1)
+    return Sender{ex::schedule(scheduler) | ex::then(single)};
+  return Sender{ex::schedule(scheduler) | ex::bulk(ex::par, input.extent(0), normalize_row)};
 }
 
 /* classic LayerNorm used inside the SigLIP vision tower */
@@ -2237,10 +2246,14 @@ gemv_fpx(
   const floatx *RESTRICT vec
 )
 {
+  // Each bulk iteration computes one row's dot product and writes only dst[i].
   return ex::schedule(scheduler) | ex::bulk(ex::par, mat.extent(0), [=](size_t i) noexcept {
+    // The default layout_right stores each row contiguously. Taking the address
+    // of its first element requires at least one column.
+    const floatx *row = &mat[i, 0];
     float sum = 0;
     for (size_t j = 0; j < mat.extent(1); j++)
-      sum += (float)mat[i, j] * (float)vec[j];
+      sum += (float)row[j] * (float)vec[j];
     dst[i] = sum;
   });
 }
@@ -2451,20 +2464,19 @@ pack_all_fpx(
     pack_panel_fpx(packed, mat, p);
 }
 
-/* Scalar fallback for the remainder tiles. */
-template <ex::scope_token ScopeToken, class DstLayoutPolicy, class MatLayoutPolicy, class SrcLayoutPolicy>
-static inline void
+/* Scalar GEMM for short prompts and remainder tiles. */
+template <class DstLayoutPolicy, class MatLayoutPolicy, class SrcLayoutPolicy>
+static ex::sender auto
 gemm_fpx_scalar(
   ex::task_scheduler scheduler,
-  ScopeToken token,
   std::mdspan<floatx, std::dims<2>, DstLayoutPolicy> dst,
   std::mdspan<const floatx, std::dims<2>, MatLayoutPolicy> mat,
   std::mdspan<const floatx, std::dims<2>, SrcLayoutPolicy> src
 )
 {
-  for (size_t i = 0; i < dst.extent(0); i++) {
-    auto row_sender = ex::schedule(scheduler) | ex::then([=]() noexcept {
-        for (size_t j = 0; j < dst.extent(1); j++)
+  return ex::schedule(scheduler)
+    | ex::bulk(ex::par, dst.extent(1), [=](size_t j) noexcept {
+        for (size_t i = 0; i < dst.extent(0); ++i)
         {
           float sum = 0.0f;
           for (size_t l = 0; l < src.extent(1); l++)
@@ -2472,8 +2484,6 @@ gemm_fpx_scalar(
           dst[i, j] = (floatx)sum;
         }
       });
-    ex::spawn(std::move(row_sender), token);
-  }
 }
 
 /* Accumulate Ap.T @ Bp into an 8x8 tile. Both panels have shape (kc, 8). */
@@ -2646,7 +2656,7 @@ static ex::sender auto with_counting_scope(ex::task_scheduler scheduler, F f)
  * fpx src (m, k) @ fpx mat.T (k, n) = fpx dst (m, n)
  */
 static ex::sender auto
-gemm_fpx(
+gemm_fpx_blocked(
   ex::task_scheduler scheduler,
   std::mdspan<floatx, std::dims<2>> dst,
   std::mdspan<const floatx, std::dims<2>, std::layout_stride> mat,
@@ -2734,16 +2744,22 @@ gemm_fpx(
 
           // Remainder: leftover rows (full width) + leftover columns (remaining
           // height only, so the (m_full:m, n_full:n) corner isn't done twice)
+          auto spawn_remainder = [&](auto out, auto weights, auto input) {
+            if (out.empty()) return;
+            auto work = gemm_fpx_scalar(scheduler, out, weights, input)
+              | ex::upon_error([](auto) noexcept { std::terminate(); });
+            ex::spawn(std::move(work), token);
+          };
           if (m_full < m)
           {
-            gemm_fpx_scalar(scheduler, token,
+            spawn_remainder(
               std::submdspan(dst, std::pair{m_full, m}, std::full_extent), mat,
               std::submdspan(src, std::pair{m_full, m}, std::full_extent)
             );
           }
           if (n_full < n && m_full > 0)
           {
-            gemm_fpx_scalar(scheduler, token,
+            spawn_remainder(
               std::submdspan(dst, std::pair{0, m_full}, std::pair{n_full, n}),
               std::submdspan(mat, std::pair{n_full, n}, std::full_extent),
               std::submdspan(src, std::pair{0, m_full}, std::full_extent)
@@ -2751,6 +2767,22 @@ gemm_fpx(
           }
         });
   });
+}
+
+static ex::sender auto
+gemm_fpx(
+  ex::task_scheduler scheduler,
+  std::mdspan<floatx, std::dims<2>> dst,
+  std::mdspan<const floatx, std::dims<2>, std::layout_stride> mat,
+  std::mdspan<const floatx, std::dims<2>, std::layout_stride> src
+)
+{
+  using Sender = exec::variant_sender<
+    decltype(gemm_fpx_scalar(scheduler, dst, mat, src)),
+    decltype(gemm_fpx_blocked(scheduler, dst, mat, src))>;
+  if (dst.extent(0) < 8)
+    return Sender{gemm_fpx_scalar(scheduler, dst, mat, src)};
+  return Sender{gemm_fpx_blocked(scheduler, dst, mat, src)};
 }
 
 /**
