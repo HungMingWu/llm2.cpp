@@ -3134,8 +3134,11 @@ static ex::sender auto gelu(ex::task_scheduler scheduler,
  * RoPE frequency table for a single position, `hdim` floats per table
  * with cos & sin interleaved (that's what the rotation below reads).
  */
-static void rope_freqs_pos(floatx *slid, floatx *full, int hdim, float theta_l,
-                           float theta_g, int pos) {
+static void rope_freqs_pos(
+  std::mdspan<floatx, std::dims<1>> slid,
+  std::mdspan<floatx, std::dims<1>> full,
+  float theta_l, float theta_g, int pos) {
+  const auto hdim = slid.extent(0);
   for (int d = 0; d < hdim / 2; d++) {
     float e = (float)(-2 * d) / (float)hdim; /* exponent */
 
@@ -3151,14 +3154,14 @@ static void rope_freqs_pos(floatx *slid, floatx *full, int hdim, float theta_l,
   }
 }
 
-/**
- * RoPE frequency table for the `n` positions starting at `pos`, one
- * `hdim` block per position, `stride` floats apart in both tables.
- */
-static auto rope_freqs(floatx *slid, floatx *full, int hdim, int stride,
-                       float theta_l, float theta_g, int pos, int n) {
-  return ex::bulk(ex::par, n, [=](int t) noexcept {
-    rope_freqs_pos(slid + (size_t)t * stride, full + (size_t)t * stride, hdim,
+/* Each (ntok, hdim) table starts at absolute position pos. */
+static auto rope_freqs(
+  std::mdspan<floatx, std::dims<2>> slid,
+  std::mdspan<floatx, std::dims<2>> full,
+  float theta_l, float theta_g, int pos) {
+  return ex::bulk(ex::par, slid.extent(0), [=](size_t t) noexcept {
+    rope_freqs_pos(std::submdspan(slid, t, std::full_extent),
+                   std::submdspan(full, t, std::full_extent),
                    theta_l, theta_g, pos + t);
   });
 }
@@ -3767,8 +3770,9 @@ forward_text_decode(ex::task_scheduler scheduler, std::stop_token token,
   auto xg = std::submdspan(tb->xg.view(), std::pair{0, 1}, std::full_extent);
 
   /* Precompute cos & sin for all frequencies used in RoPE. */
-  co_await (ex::schedule(scheduler) | rope_freqs(tb->cs_slid.data(), tb->cs_full.data(),
-                                                hdim, /*fstr=*/0, tc->theta_l, tc->theta_g, pos, 1));
+  std::mdspan slid(tb->cs_slid.data(), 1, hdim);
+  std::mdspan full(tb->cs_full.data(), 1, hdim);
+  co_await (ex::schedule(scheduler) | rope_freqs(slid, full, tc->theta_l, tc->theta_g, pos));
   co_await stop_checkpoint(token);
 
   /* Clamp large residuals to avoid FP16 overflow before the next RMSNorm
@@ -3800,7 +3804,7 @@ forward_text_decode(ex::task_scheduler scheduler, std::stop_token token,
     auto keys = std::submdspan(tb->kvc.view(), l, 0, std::full_extent, std::full_extent, std::full_extent);
     auto values = std::submdspan(tb->kvc.view(), l, 1, std::full_extent, std::full_extent, std::full_extent);
 
-    std::mdspan freqs(sliding ? tb->cs_slid.data() : tb->cs_full.data(), 1, hdim);
+    auto freqs = sliding ? slid : full;
 
     /* sliding-window (true) or full attention (false)? */
     bool loc_att = sliding && pos >= tc->slide;
@@ -3945,8 +3949,9 @@ forward_decoder_chunk(
   const int max_k = spos + ntok;
 
   /* Precompute RoPE cos/sin tables for sliding and global layers. */
-  co_await (ex::schedule(scheduler) | rope_freqs(
-    tb->cs_slid.data(), tb->cs_full.data(), hdim, hdim, tc->theta_l, tc->theta_g, spos, ntok));
+  std::mdspan slid(tb->cs_slid.data(), ntok, hdim);
+  std::mdspan full(tb->cs_full.data(), ntok, hdim);
+  co_await (ex::schedule(scheduler) | rope_freqs(slid, full, tc->theta_l, tc->theta_g, spos));
   co_await stop_checkpoint(token);
 
   floatx asc = (floatx)(1.0f / sqrtf((float)tc->q_scale));
@@ -4034,7 +4039,7 @@ forward_decoder_chunk(
       });
     }, scope_object{});
 
-    std::mdspan freqs(tc->swa[l] ? tb->cs_slid.data() : tb->cs_full.data(), ntok, hdim);
+    auto freqs = tc->swa[l] ? slid : full;
     auto keys = std::submdspan(tb->kvc.view(), l, 0, std::full_extent, std::full_extent, std::full_extent);
     auto values = std::submdspan(tb->kvc.view(), l, 1, std::full_extent, std::full_extent, std::full_extent);
 
