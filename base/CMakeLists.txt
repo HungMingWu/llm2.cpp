@@ -9,6 +9,7 @@ PUBLIC
   TYPE CXX_MODULES
   FILES
     base.cppm
+    tensor.cppm
     cli.cppm
     mmio.cppm
 )

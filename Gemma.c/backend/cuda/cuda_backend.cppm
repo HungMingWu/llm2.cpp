@@ -5,12 +5,13 @@ module;
 #include <cstdint>
 export module cuda_backend;
 import cpu_backend;
+import tensor;
 
 export class cuda_backend {
   struct impl;
   std::unique_ptr<impl> state_;
-  void multiply(float* dst, const float* mat, std::size_t mat_pitch,
-                const float* src, std::size_t src_pitch, int m, int n, int k) const;
+  void multiply(TensorType type, void* dst, const void* mat, std::size_t mat_pitch,
+                const void* src, std::size_t src_pitch, int m, int n, int k) const;
 
 public:
   cpu_backend::scheduler_type scheduler;
@@ -21,6 +22,9 @@ public:
   static bool available() noexcept;
   int device_id() const noexcept;
   std::uint64_t completed_gemms() const noexcept;
-  using input = std::mdspan<const float, std::dims<2>, std::layout_stride>;
-  void gemm(std::mdspan<float, std::dims<2>> dst, input mat, input src) const;
+  template<class T>
+  using matrix = std::mdspan<const T, std::dims<2>, std::layout_stride>;
+  using input = matrix<float>;
+  template<fpx_element T>
+  void gemm(std::mdspan<T, std::dims<2>> dst, matrix<T> mat, matrix<T> src) const;
 };

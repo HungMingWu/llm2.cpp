@@ -8,20 +8,21 @@ module;
 
 export module ops:layernorm;
 import hybrid_executor;
+import tensor;
 
 export {
 
 // Views are borrowed through completion. The source may alias the destination.
-template<class T>
+template<class T, class Weight = T, class Src = T>
 struct layernorm_op {
   std::mdspan<T, std::dims<2>> dst;
-  std::mdspan<const T, std::dims<2>> src;
-  const T* weight;
-  const T* bias;
+  std::mdspan<const Src, std::dims<2>> src;
+  const Weight* weight;
+  const Weight* bias;
   float eps;
 };
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto execute_on(const cpu_backend& backend, layernorm_op<T> op) {
   return STDEXEC::schedule(backend.scheduler)
        | STDEXEC::bulk(STDEXEC::par, op.dst.extent(0), [op](std::size_t i) noexcept {
@@ -47,7 +48,7 @@ STDEXEC::sender auto execute_on(const cpu_backend& backend, layernorm_op<T> op) 
          });
 }
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto layernorm(hybrid_executor executor,
     std::mdspan<T, std::dims<2>> dst,
     std::mdspan<const std::type_identity_t<T>, std::dims<2>> src,

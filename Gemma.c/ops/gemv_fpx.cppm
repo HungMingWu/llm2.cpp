@@ -11,6 +11,7 @@ module;
 
 export module ops:gemv_fpx;
 import hybrid_executor;
+import tensor;
 
 namespace gemv_fpx_detail {
 namespace ex = STDEXEC;
@@ -66,14 +67,14 @@ auto bulk_dynamic(
 export {
 
 // dst[m] = mat[m,n] @ vec[n]. All views are borrowed until completion.
-template<class T>
+template<class T, class Weight = T, class Src = T>
 struct gemv_fpx_op {
   std::span<T> dst;
-  std::mdspan<const T, std::dims<2>> mat;
-  std::span<const T> vec;
+  std::mdspan<const Weight, std::dims<2>> mat;
+  std::span<const Src> vec;
 };
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto execute_on(const cpu_backend& backend, gemv_fpx_op<T> op) {
   return STDEXEC::schedule(backend.scheduler)
        | gemv_fpx_detail::bulk_dynamic(op.mat.extent(0), 64, [op](std::size_t i) noexcept {
@@ -84,7 +85,7 @@ STDEXEC::sender auto execute_on(const cpu_backend& backend, gemv_fpx_op<T> op) {
          });
 }
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto gemv_fpx(hybrid_executor executor,
     std::span<std::type_identity_t<T>> dst,
     std::mdspan<const std::type_identity_t<T>, std::dims<2>> mat,

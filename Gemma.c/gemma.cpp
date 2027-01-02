@@ -24,7 +24,7 @@
  *   - mmap'd weight loading (falls back to a plain read on `--no-mmap`)
  *   - KV-cache streaming generation, chunked prefill
  *   - Temperature / top-k / top-p / repetition-penalty sampling
- *   - float32 / float16 / bfloat16 weights, selectable at compile time
+ *   - FP32 model weights and optional W8A8 quantization
  *   - A from-scratch BPE tokenizer, weights embedded straight into the
  *     `.bin` file by the export script
  *   - Runs on Linux, macOS, and Windows (MinGW), with GCC, Clang or MSVC
@@ -43,14 +43,7 @@
  * `make` builds the C++26 inference engine and compiles the bundled STB image
  * codec as C for compatibility with that library's implementation details.
  *
- * Weight dtype defaults to float32; override with -DDTYPE at compile time
- * (FP32 / FP16 / BF16), or `make DTYPE=BF16`:
- *
- *   ```bash
- *   make DTYPE=BF16
- *   ```
- *
- * (This has to match the dtype the .bin file was exported with.)
+ * The GEMA file dtype must match runtime_type (FP32 by default).
  *
  * Basic usage:
  *
@@ -153,6 +146,7 @@
 #include <utility>
 #include <vector>
 #include <variant>
+#include <limits>
 #include <exception>
 #include <stdexec/execution.hpp>
 #include <exec/lifetime.hpp>
@@ -166,6 +160,7 @@ import cli;
 import gemma_support;
 import hybrid_executor;
 import ops;
+import tensor;
 import io;
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -488,34 +483,11 @@ load_image_utf8(const char *utf8_path, int *w, int *h, int *ch, int req_comp)
 /* 02 config: dtypes, ISA switches, tiny utils                                */
 /*----------------------------------------------------------------------------*/
 
-// Macros for different dtypes
-// TODO: dispatch dtype at runtime using the `#include __FILE__` trick
-#define FP16 1
-#define BF16 2
-#define FP32 3
-
-// Default dtype
-#if !defined(DTYPE)
-#  define DTYPE FP32
-#endif
-
-// clang-format off
-#if DTYPE == FP16
-#  define floatx     _Float16
-#  define DTYPE_MAGIC  "f16"
-#  define FLOATX_MAX (((union {floatx f; uint16_t b; }){.b = 0x00007BFF}).f)
-#elif DTYPE == BF16
-#  define floatx     __bf16
-#  define DTYPE_MAGIC  "b16"
-#  define FLOATX_MAX (((union {floatx f; uint16_t b; }){.b = 0x00007F7F}).f)
-#elif DTYPE == FP32
-#  define floatx     float
-#  define DTYPE_MAGIC  "f32"
-#  define FLOATX_MAX (((union {floatx f; uint32_t b; }){.b = 0x7F7FFFFF}).f)
-#else
-#  error "unsupported DTYPE"
-#endif
-// clang-format on
+// The legacy GEMA reader requires a single matching floating-point dtype.
+inline constexpr TensorType runtime_type = TensorType::FP32;
+using floatx = tensor_type_t<runtime_type>;
+constexpr auto DTYPE_MAGIC = runtime_type == TensorType::FP32 ? "f32" : "f16";
+constexpr floatx FLOATX_MAX = std::numeric_limits<floatx>::max();
 
 // no-fast-math
 #if defined(__GCC__)
@@ -1074,13 +1046,18 @@ decode(GemmaTokenizer *tok, int id, char *byte_buf)
 /* a linear layer, either dense fpx or int8 + scales */
 struct QTensor
 {
-  bool quant = false;
-  std::mdspan<floatx, std::dims<2>> fpx;
-  struct
-  {
-    std::mdspan<int8_t, std::dims<2>> q;
-    floatx *scales = nullptr;
-  } i8;
+  // GEMA stores packed weights immediately after a variable-length tokenizer.
+  // Preserve its legacy views independently of the aligned tensor_view API.
+  using dense_view = std::mdspan<const floatx, std::dims<2>>;
+  using int8_view = std::mdspan<const int8_t, std::dims<2>>;
+  std::variant<dense_view, int8_view> values;
+  std::span<const floatx> scales;
+
+  TensorType type() const noexcept {
+    return std::holds_alternative<int8_view>(values) ? TensorType::INT8 : runtime_type;
+  }
+  dense_view fpx() const { return std::get<dense_view>(values); }
+  int8_view i8() const { return std::get<int8_view>(values); }
 };
 
 /* */
@@ -1136,15 +1113,12 @@ struct IoReader
 static inline void
 mmap_qtensor(QTensor *w, IoReader &reader, int rows, int cols, bool quant)
 {
-  w->quant = quant;
-  if (quant)
-  {
-    w->i8.q = reader.read_mdspan<int8_t>(rows, cols);
-    w->i8.scales = reader.read<floatx>(rows);
-  }
-  else
-  {
-    w->fpx = reader.read_mdspan<floatx>(rows, cols);
+  if (quant) {
+    w->values = QTensor::int8_view(reader.read_mdspan<int8_t>(rows, cols));
+    w->scales = {reader.read<floatx>(rows), static_cast<size_t>(rows)};
+  } else {
+    w->values = QTensor::dense_view(reader.read_mdspan<floatx>(rows, cols));
+    w->scales = {};
   }
 }
 
@@ -1887,7 +1861,7 @@ static ex::sender auto rmsnorm(
         sum_squares += (float)row_ptr[i] * (float)row_ptr[i];
     float inverse_rms = 1.0f / sqrtf(sum_squares / (float)input.extent(1) + epsilon);
     for (size_t i = 0; i < input.extent(1); i++)
-        output[row, i] = (weights ? (weights[i] + 1) : 1.0f) * (inverse_rms * input[row, i]);
+        output[row, i] = static_cast<floatx>((weights ? (weights[i] + 1) : 1.0f) * (inverse_rms * input[row, i]));
   };
 
   auto single = [normalize_row]() noexcept { normalize_row(0); };
@@ -1906,7 +1880,7 @@ static ex::sender auto rmsnorm(
 static floatx
 quantize_act(std::span<int8_t> dst, std::span<const floatx> vec)
 {
-  floatx amax = 0.0f;
+  floatx amax{};
 
   for (size_t d = 0; d < vec.size(); d++)
   {
@@ -2661,7 +2635,7 @@ static ex::sender auto att_normalize(
   return ex::schedule(scheduler) | ex::bulk(ex::par, rows, [=](size_t row) noexcept {
     floatx *scores = &att[row, 0];
     if (asc != 1.0f) {
-      for (int i = 0; i < len; i++) scores[i] *= asc;
+      for (int i = 0; i < len; i++) scores[i] = static_cast<floatx>(scores[i] * asc);
     }
     att_softcap(scores, len, sc_att);
     if (attention_mask.size() != 0) {
@@ -2698,7 +2672,7 @@ prepare_image(const std::string &path, int img_px)
   std::vector<floatx> out(count);
   for (size_t i = 0; i < count; i++)
   {
-    out[i] = (resized[i] / 255.0f - 0.5f) / 0.5f;
+    out[i] = static_cast<floatx>((resized[i] / 255.0f - 0.5f) / 0.5f);
   }
   return out;
 }
@@ -2777,7 +2751,7 @@ prepare_longimage(
   if (rsz_r == NULL) return {};
   for (size_t i = 0; i < epi; i++)
   {
-    out[i] = (rsz[i] / 255.0f - 0.5f) / 0.5f;
+    out[i] = static_cast<floatx>((rsz[i] / 255.0f - 0.5f) / 0.5f);
   }
 
   for (int i = 0; i < hn_crops; i++)
@@ -2807,7 +2781,7 @@ prepare_longimage(
       floatx *dst = out.data() + (size_t)idx * epi;
       for (size_t k = 0; k < epi; k++)
       {
-        dst[k] = (rsz_crop[k] / 255.0f - 0.5f) / 0.5f;
+        dst[k] = static_cast<floatx>((rsz_crop[k] / 255.0f - 0.5f) / 0.5f);
       }
     }
 
@@ -2932,17 +2906,18 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
 
   /* position embedding */
   if (!quant) {
+    const auto pos = enc.pos_emb.fpx();
     for (int i = 0; i < npatch; i++) {
       for (int j = 0; j < dim; j++) {
-        vb->x[i, j] = std::clamp<floatx>(vb->x[i, j] + enc.pos_emb.fpx[i, j], -FLOATX_MAX, FLOATX_MAX);
+        vb->x[i, j] = std::clamp<floatx>(vb->x[i, j] + pos[i, j], -FLOATX_MAX, FLOATX_MAX);
       }
     }
   } else {
-    /* dequantize per row */
+    const auto pos = enc.pos_emb.i8();
     for (int i = 0; i < npatch; i++) {
       for (int j = 0; j < dim; j++) {
-        float scale = (float)enc.pos_emb.i8.scales[i];
-        float val = (float)enc.pos_emb.i8.q[i, j] * scale;
+        float scale = (float)enc.pos_emb.scales[i];
+        float val = (float)pos[i, j] * scale;
         vb->x[i, j] = std::clamp<floatx>(vb->x[i, j] + (floatx)val, -FLOATX_MAX, FLOATX_MAX);
       }
     }
@@ -2970,10 +2945,10 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
 
   auto project = [&](auto dst, const QTensor &weights, auto src, auto &buffer, auto &scales) {
     using Sender = exec::variant_sender<
-      decltype(gemm_fpx(executor, dst, weights.fpx, src)),
-      decltype(gemm_int8(scheduler, dst, weights.i8.q, weights.i8.scales, buffer.view(), scales.data()))>;
-    if (!quant) return Sender{gemm_fpx(executor, dst, weights.fpx, src)};
-    return Sender{gemm_int8(scheduler, dst, weights.i8.q, weights.i8.scales, buffer.view(), scales.data())};
+      decltype(gemm_fpx(executor, dst, weights.fpx(), src)),
+      decltype(gemm_int8(scheduler, dst, weights.i8(), weights.scales.data(), buffer.view(), scales.data()))>;
+    if (!quant) return Sender{gemm_fpx(executor, dst, weights.fpx(), src)};
+    return Sender{gemm_int8(scheduler, dst, weights.i8(), weights.scales.data(), buffer.view(), scales.data())};
   };
 
   auto add_bias_residual = [=](const floatx *bias) {
@@ -3097,13 +3072,13 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
    * x (img_tok, dim) = x (img_tok, dim) @ proj (dim, dim) */
   std::mdspan x(tb->x.data(), img_tok, tc.dim);
   if (!quant) {
-    ex::sync_wait(gemm_fpx(executor, x, enc.proj.fpx, v_x));
+    ex::sync_wait(gemm_fpx(executor, x, enc.proj.fpx(), v_x));
   } else {
     std::mdspan x_i8 = std::submdspan(vb->x_i8.view(), std::pair {0, img_tok}, std::full_extent);
     ex::sync_wait(
       exec::sequence(
         quantize_acts(scheduler, x_i8, vb->xsc.data(), v_x),
-        gemm_int8(scheduler, x, enc.proj.i8.q, enc.proj.i8.scales, x_i8, vb->xsc.data())
+        gemm_int8(scheduler, x, enc.proj.i8(), enc.proj.scales.data(), x_i8, vb->xsc.data())
       ));
   }
   if (is_interrupted())
@@ -3123,9 +3098,9 @@ make_qkv_fpx_sender(hybrid_executor executor, TextBuffer *tb, const TextDecoderL
     std::move(executor), tb, &layer,
     [](hybrid_executor executor, TextBuffer *tb, const TextDecoderLayer *layer) {
       return ex::when_all(
-        gemv_fpx(executor, tb->xq, layer->wq.fpx, tb->x.data()),
-        gemv_fpx(executor, tb->xk, layer->wk.fpx, tb->x.data()),
-        gemv_fpx(executor, tb->xv, layer->wv.fpx, tb->x.data())
+        gemv_fpx(executor, tb->xq, layer->wq.fpx(), tb->x.data()),
+        gemv_fpx(executor, tb->xk, layer->wk.fpx(), tb->x.data()),
+        gemv_fpx(executor, tb->xv, layer->wv.fpx(), tb->x.data())
       );
     });
 }
@@ -3138,12 +3113,12 @@ make_qkv_int8_sender(ex::task_scheduler scheduler, TextBuffer *tb, const TextDec
     std::move(scheduler), tb, &layer, x_scale,
     [](ex::task_scheduler scheduler, TextBuffer *tb, const TextDecoderLayer *layer, floatx x_scale) {
       return ex::when_all(
-        gemv_int8(scheduler, tb->xq, layer->wq.i8.q,
-                  layer->wq.i8.scales, tb->x_i8.data(), x_scale),
-        gemv_int8(scheduler, tb->xk, layer->wk.i8.q,
-                  layer->wk.i8.scales, tb->x_i8.data(), x_scale),
-        gemv_int8(scheduler, tb->xv, layer->wv.i8.q,
-                  layer->wv.i8.scales, tb->x_i8.data(), x_scale)
+        gemv_int8(scheduler, tb->xq, layer->wq.i8(),
+                  layer->wq.scales.data(), tb->x_i8.data(), x_scale),
+        gemv_int8(scheduler, tb->xk, layer->wk.i8(),
+                  layer->wk.scales.data(), tb->x_i8.data(), x_scale),
+        gemv_int8(scheduler, tb->xv, layer->wv.i8(),
+                  layer->wv.scales.data(), tb->x_i8.data(), x_scale)
       );
     });
 }
@@ -3256,10 +3231,10 @@ forward_text_decode(hybrid_executor executor, ex::task_scheduler scheduler, std:
     /* Project attention output back to the model dimension. */
     if (quant) {
       const floatx xo_scale = quantize_act(tb->xo_i8.span().first(q_sz), tb->xo.span().first(q_sz));
-      co_await gemv_int8(scheduler, std::span<floatx>(tb->x), layer.wo.i8.q,
-                         layer.wo.i8.scales, tb->xo_i8.data(), xo_scale);
+      co_await gemv_int8(scheduler, std::span<floatx>(tb->x), layer.wo.i8(),
+                         layer.wo.scales.data(), tb->xo_i8.data(), xo_scale);
     } else {
-      co_await gemv_fpx(executor, std::span<floatx>(tb->x), layer.wo.fpx, tb->xo.data());
+      co_await gemv_fpx(executor, std::span<floatx>(tb->x), layer.wo.fpx(), tb->xo.data());
     }
     if (tc->mlp_pre) {
       co_await rmsnorm(scheduler, x, x, layer.n2, tc->eps);
@@ -3276,15 +3251,15 @@ forward_text_decode(hybrid_executor executor, ex::task_scheduler scheduler, std:
     if (quant) {
       const floatx x_scale = quantize_act(tb->x_i8.span().first(dim), tb->x.span().first(dim));
       co_await ex::when_all(
-        gemv_int8(scheduler, tb->xg.span(), layer.w2.i8.q,
-                  layer.w2.i8.scales, tb->x_i8.data(), x_scale),
-        gemv_int8(scheduler, tb->xu, layer.w1.i8.q,
-                  layer.w1.i8.scales, tb->x_i8.data(), x_scale)
+        gemv_int8(scheduler, tb->xg.span(), layer.w2.i8(),
+                  layer.w2.scales.data(), tb->x_i8.data(), x_scale),
+        gemv_int8(scheduler, tb->xu, layer.w1.i8(),
+                  layer.w1.scales.data(), tb->x_i8.data(), x_scale)
       );
     } else {
       co_await ex::when_all(
-        gemv_fpx(executor, tb->xg.span(), layer.w2.fpx, tb->x.data()),
-        gemv_fpx(executor, tb->xu, layer.w1.fpx, tb->x.data())
+        gemv_fpx(executor, tb->xg.span(), layer.w2.fpx(), tb->x.data()),
+        gemv_fpx(executor, tb->xu, layer.w1.fpx(), tb->x.data())
       );
     }
     co_await stop_checkpoint(token);
@@ -3294,10 +3269,10 @@ forward_text_decode(hybrid_executor executor, ex::task_scheduler scheduler, std:
     if (quant) {
       const floatx xg_scale = quantize_act(tb->xg_i8.span().first(tc->mlp_dim),
                                           tb->xg.span().first(tc->mlp_dim));
-      co_await gemv_int8(scheduler, std::span<floatx>(tb->x), layer.w3.i8.q,
-                         layer.w3.i8.scales, tb->xg_i8.data(), xg_scale);
+      co_await gemv_int8(scheduler, std::span<floatx>(tb->x), layer.w3.i8(),
+                         layer.w3.scales.data(), tb->xg_i8.data(), xg_scale);
     } else {
-      co_await gemv_fpx(executor, std::span<floatx>(tb->x), layer.w3.fpx, tb->xg.data());
+      co_await gemv_fpx(executor, std::span<floatx>(tb->x), layer.w3.fpx(), tb->xg.data());
     }
     co_await stop_checkpoint(token);
     if (tc->mlp_pst) {
@@ -3314,10 +3289,10 @@ forward_text_decode(hybrid_executor executor, ex::task_scheduler scheduler, std:
   if (do_logit) {
     if (quant) {
       const floatx xscale = quantize_act(tb->x_i8.span().first(dim), tb->x.span().first(dim));
-      co_await gemv_int8(scheduler, tb->logits, dec->emb.i8.q,
-                         dec->emb.i8.scales, tb->x_i8.data(), xscale);
+      co_await gemv_int8(scheduler, tb->logits, dec->emb.i8(),
+                         dec->emb.scales.data(), tb->x_i8.data(), xscale);
     } else {
-      co_await gemv_fpx(executor, tb->logits, dec->emb.fpx, tb->x.data());
+      co_await gemv_fpx(executor, tb->logits, dec->emb.fpx(), tb->x.data());
     }
     co_await stop_checkpoint(token);
     att_softcap(tb->logits.data(), tc->nvocab, tc->sc_log);
@@ -3394,11 +3369,11 @@ forward_decoder_chunk(
 
   auto project = [&](auto dst, const QTensor &weights, auto src, auto &buffer, auto &scales) {
     using Sender = exec::variant_sender<
-      decltype(gemm_fpx(executor, dst, weights.fpx, src)),
-      decltype(gemm_int8(scheduler, dst, weights.i8.q, weights.i8.scales, {}, scales.data()))>;
-    if (!quant) return Sender{gemm_fpx(executor, dst, weights.fpx, src)};
+      decltype(gemm_fpx(executor, dst, weights.fpx(), src)),
+      decltype(gemm_int8(scheduler, dst, weights.i8(), weights.scales.data(), {}, scales.data()))>;
+    if (!quant) return Sender{gemm_fpx(executor, dst, weights.fpx(), src)};
     std::mdspan input(buffer.data(), src.extent(0), src.extent(1));
-    return Sender{gemm_int8(scheduler, dst, weights.i8.q, weights.i8.scales, input, scales.data())};
+    return Sender{gemm_int8(scheduler, dst, weights.i8(), weights.scales.data(), input, scales.data())};
   };
 
   auto post_norm = [&](bool enabled, const floatx *weights) {
@@ -3437,14 +3412,14 @@ forward_decoder_chunk(
               if (!quant) {
                 submit(scope_token, gemm_fpx(
                   executor, dst_view,
-                  std::submdspan(weights.fpx, rows, std::full_extent),
+                  std::submdspan(weights.fpx(), rows, std::full_extent),
                   std::submdspan(x, tokens, std::full_extent)));
               } else {
                 std::mdspan x_i8_view(tb->x_i8.data() + (size_t)t0 * dim, tn, dim);
                 submit(scope_token, gemm_int8(
                   scheduler, dst_view,
-                  std::submdspan(weights.i8.q, rows, std::full_extent),
-                  weights.i8.scales + first_row, x_i8_view, tb->xsc.data() + t0));
+                  std::submdspan(weights.i8(), rows, std::full_extent),
+                  weights.scales.data() + first_row, x_i8_view, tb->xsc.data() + t0));
               }
             }
           }
@@ -3548,11 +3523,11 @@ forward_decoder_chunk(
   if (do_logit) {
     floatx *last_x = tb->x.data() + (ntok - 1) * dim;
     if (!quant) {
-      co_await gemv_fpx(executor, tb->logits, dec->emb.fpx, last_x);
+      co_await gemv_fpx(executor, tb->logits, dec->emb.fpx(), last_x);
     } else {
       floatx xscale = quantize_act(tb->x_i8.span().first(dim), std::span(last_x, dim));
-      co_await gemv_int8(scheduler, tb->logits, dec->emb.i8.q,
-                              dec->emb.i8.scales, tb->x_i8.data(), xscale);
+      co_await gemv_int8(scheduler, tb->logits, dec->emb.i8(),
+                              dec->emb.scales.data(), tb->x_i8.data(), xscale);
     }
     co_await stop_checkpoint(token);
 
@@ -3570,6 +3545,15 @@ forward_decoder_chunk(
 NO_FAST_MATH_END;
 
 /* language + vision model forward */
+static void copy_embedding(floatx* dst, const QTensor& emb, int token, int dim, floatx scale) {
+  auto copy = [&](auto weights) {
+    for (int d = 0; d < dim; ++d)
+      dst[d] = static_cast<floatx>(weights[token, d]) * scale;
+  };
+  if (emb.type() == TensorType::INT8) copy(emb.i8());
+  else copy(emb.fpx());
+}
+
 int forward_gemma_decode(hybrid_executor executor, ex::task_scheduler scheduler, GemmaModel *model, TextBuffer *tb, int token, int pos) {
   if (pos >= tb->clen)
   {
@@ -3585,27 +3569,20 @@ int forward_gemma_decode(hybrid_executor executor, ex::task_scheduler scheduler,
   floatx esc;
   if (dec->config.mlp_pre) {
     /* gemma 2/3 */
-    esc = 1.0f;
+    esc = floatx{1};
   } else {
     /* gemma 1 */
     esc = (floatx)sqrtf((float)dec->config.dim);
   }
   if (model->quant) {
     /* dequantize */
-    esc *= dec->emb.i8.scales[token];
+    esc *= dec->emb.scales[token];
   }
 
   int dim = dec->config.dim;
   
   /* x = emb[tok] * esc */
-  int d;
-  for (d = 0; d < dim; d++) {
-    if (!model->quant) {
-      tb->x[d] = dec->emb.fpx[token, d] * esc;
-    } else {
-      tb->x[d] = (floatx)dec->emb.i8.q[token, d] * esc;
-    }
-  }
+  copy_embedding(tb->x.data(), dec->emb, token, dim, esc);
   if (is_interrupted()) {
     rc = 1;
   } else {
@@ -3672,26 +3649,16 @@ forward_gemma_prefill(
       floatx esc;
       if (dec->config.mlp_pre) {
         /* gemma 2/3 */
-        esc = 1.0f;
+        esc = floatx{1};
       } else {
         /* gemma 1 */
         esc = (floatx)sqrtf((float)dec->config.dim);
       }
       if (model->quant) {
-        esc *= dec->emb.i8.scales[token];
+        esc *= dec->emb.scales[token];
       }
  
-      for (int d = 0; d < dim; d++)
-      {
-        if (!model->quant)
-        {
-          x[t, d] = dec->emb.fpx[token, d] * esc;
-        }
-        else
-        {
-          x[t, d] = (floatx)dec->emb.i8.q[token, d] * esc;
-        }
-      }
+      copy_embedding(&x[t, 0], dec->emb, token, dim, esc);
     }
 
     const int spos = pos + off;
@@ -4101,7 +4068,7 @@ sample(
   int       pos           = 0;
   int       token         = 0;
   std::vector<uint8_t>    visited(nvocab, 0);
-  std::vector<floatx>     probs(nvocab, 0.0);;
+  std::vector<floatx>     probs(nvocab, floatx{});
   std::vector<FloatIdx> logit_indices(nvocab);
   int       bos_tok       = 0;
   InjectData injected    = {};

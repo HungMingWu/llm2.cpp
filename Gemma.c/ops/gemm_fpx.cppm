@@ -11,6 +11,7 @@ module;
 
 export module ops:gemm_fpx;
 import hybrid_executor;
+import tensor;
 import gemma_support;
 
 namespace gemm_fpx_detail {
@@ -341,14 +342,14 @@ gemm_fpx_blocked(
 export {
 
 // dst[m,n] = src[m,k] @ mat[n,k].T. All views are borrowed until completion.
-template<class T>
+template<class T, class Weight = T, class Src = T>
 struct gemm_fpx_op {
   std::mdspan<T, std::dims<2>> dst;
-  std::mdspan<const T, std::dims<2>, std::layout_stride> mat;
-  std::mdspan<const T, std::dims<2>, std::layout_stride> src;
+  std::mdspan<const Weight, std::dims<2>, std::layout_stride> mat;
+  std::mdspan<const Src, std::dims<2>, std::layout_stride> src;
 };
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto execute_on(const cpu_backend& backend, gemm_fpx_op<T> op) {
   using namespace gemm_fpx_detail;
   auto scheduler = backend.scheduler;
@@ -362,14 +363,15 @@ STDEXEC::sender auto execute_on(const cpu_backend& backend, gemm_fpx_op<T> op) {
 }
 
 #ifdef GEMMA_ENABLE_CUDA
-inline STDEXEC::sender auto execute_on(const cuda_backend& backend, gemm_fpx_op<float> op) {
+template<fpx_element T>
+STDEXEC::sender auto execute_on(const cuda_backend& backend, gemm_fpx_op<T> op) {
   return STDEXEC::schedule(backend.scheduler) | STDEXEC::then([&backend, op] {
     backend.gemm(op.dst, op.mat, op.src);
   });
 }
 #endif
 
-template<class T>
+template<fpx_element T>
 STDEXEC::sender auto gemm_fpx(hybrid_executor executor,
     std::mdspan<T, std::dims<2>> dst,
     std::mdspan<const std::type_identity_t<T>, std::dims<2>, std::layout_stride> mat,

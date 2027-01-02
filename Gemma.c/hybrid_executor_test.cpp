@@ -144,6 +144,81 @@ bool check_cuda(hybrid_executor base, compute_resource_id id) {
 }
 #endif
 
+using fp16 = tensor_type_t<TensorType::FP16>;
+static_assert(sizeof(fp16) == 2);
+static_assert(std::same_as<tensor_traits<TensorType::FP16>::accumulation_type, float>);
+static_assert(!fpx_element<tensor_type_t<TensorType::BF16>> && !fpx_element<std::int8_t>);
+
+bool check_views() {
+  alignas(float) std::array<fp16, 8> data{};
+  auto bytes = std::as_bytes(std::span(data));
+  tensor_view<2> valid{TensorType::FP16, bytes, {2, 2}, {4, 2}};
+  auto v = valid.as<TensorType::FP16>();
+  static_assert(std::same_as<decltype(v[0, 0]), const fp16&>);
+  if (&v[1, 1] != &data[6]) return false;
+  auto rejected = [](tensor_view<2> view) {
+    try { (void)view.as<TensorType::FP16>(); }
+    catch (const std::logic_error&) { return true; }
+    return false;
+  };
+  return rejected({TensorType::FP32, bytes, {1, 1}, {1, 1}}) &&
+         rejected({TensorType::FP16, bytes.subspan(1), {1, 1}, {1, 1}}) &&
+         rejected({TensorType::FP16, bytes.first(6), {2, 2}, {2, 1}}) &&
+         rejected({TensorType::FP16, bytes, {2, 2}, {1, 1}}) &&
+         rejected({TensorType::FP16, bytes, {SIZE_MAX, 2}, {2, 1}});
+}
+
+bool check_half_gemm(hybrid_executor executor, std::size_t m, std::size_t n) {
+  constexpr auto half = TensorType::FP16;
+  // 2048 + 1 - 2048 distinguishes FP32 accumulation from FP16 accumulation.
+  std::vector<fp16> x(m * 4), w(n * 6), y(m * n);
+  for (std::size_t i = 0; i < m; ++i) {
+    x[i*4] = 2048; x[i*4+1] = static_cast<fp16>(i + 1); x[i*4+2] = -2048;
+  }
+  for (std::size_t j = 0; j < n; ++j) {
+    w[j*6] = 1; w[j*6+2] = static_cast<fp16>(j + 1); w[j*6+4] = 1;
+  }
+  tensor_view<2> src{half, std::as_bytes(std::span(x)), {m, 3}, {4, 1}};
+  tensor_view<2> mat{half, std::as_bytes(std::span(w)), {n, 3}, {6, 2}};
+  writable_tensor_view<2> dst{half, std::as_writable_bytes(std::span(y)), {m, n}, {n, 1}};
+  auto wrong = mat;
+  wrong.type = TensorType::FP32;
+  try {
+    (void)gemm_fpx(executor, dst, wrong, src);
+    return false;
+  } catch (const std::invalid_argument&) {
+  }
+  auto work = gemm_fpx(executor, dst, mat, src);
+  if (!ex::sync_wait(std::move(work))) return false;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j)
+      if (y[i*n+j] != static_cast<fp16>((i+1)*(j+1))) return false;
+  return true;
+}
+
+bool check_half_cpu(hybrid_executor executor) {
+  std::array<fp16, 6> weights{2048, 1, -2048, 3, 4, 5};
+  std::array<fp16, 3> vec{1, 1, 1};
+  std::array<fp16, 2> out{};
+  constexpr auto half = TensorType::FP16;
+  auto mv = gemv_fpx(executor,
+      writable_tensor_view<1>{half, std::as_writable_bytes(std::span(out)), {2}, {1}},
+      tensor_view<2>{half, std::as_bytes(std::span(weights)), {2, 3}, {3, 1}},
+      tensor_view<1>{half, std::as_bytes(std::span(vec)), {3}, {1}});
+  if (!ex::sync_wait(std::move(mv))
+      || out[0] != 1 || out[1] != 12) return false;
+  std::array<fp16, 4> x{1, 5, 7, 7};
+  const fp16 scale[]{2, 3}, bias[]{1, -1};
+  auto norm = layernorm(executor,
+      writable_tensor_view<2>{half, std::as_writable_bytes(std::span(x)), {2, 2}, {2, 1}},
+      tensor_view<2>{half, std::as_bytes(std::span(x)), {2, 2}, {2, 1}},
+      tensor_view<1>{half, std::as_bytes(std::span(scale)), {2}, {1}},
+      tensor_view<1>{half, std::as_bytes(std::span(bias)), {2}, {1}}, 2.25f);
+  if (!ex::sync_wait(std::move(norm))) return false;
+  return std::abs(float(x[0]) + 0.6f) < 0.001f && std::abs(float(x[1]) - 1.4f) < 0.001f
+      && x[2] == 1 && x[3] == -1;
+}
+
 int main(int argc, char** argv) {
   try {
     hybrid_executor invalid{0};
@@ -176,6 +251,16 @@ int main(int argc, char** argv) {
   }
 #endif
   auto manual = base.with_policy(policy::manual, hybrid_executor::default_resource);
+  if (!check_views() || !check_half_cpu(manual) || !check_half_gemm(manual, 3, 5)
+      || !check_half_gemm(manual, 11, 13)) return 17;
+#ifdef GEMMA_ENABLE_CUDA
+  if (auto id = base.cuda_resource()) {
+    auto count = [&] { return std::get<0>(ex::sync_wait(execute(base, gemm_count{})).value()); };
+    const auto before = count();
+    if (!check_gemm_fpx(base, 3, 5, 3) || !check_half_gemm(base, 3, 5) || !check_half_gemm(base.with_policy(policy::manual, *id), 11, 13)
+        || count() != before + 3) return 18;
+  }
+#endif
   auto cooperative = manual.with_policy(policy::cooperative);
   if (base.policy() != policy::automatic || manual.policy() != policy::manual ||
       cooperative.policy() != policy::cooperative || manual == base ||
