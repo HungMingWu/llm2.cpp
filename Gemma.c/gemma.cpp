@@ -156,13 +156,14 @@
 #include <stdexec/execution.hpp>
 #include <exec/lifetime.hpp>
 #include <exec/sequence.hpp>
-#include <exec/static_thread_pool.hpp>
 #include <exec/variant_sender.hpp>
 #include <exec/function.hpp>
 
 namespace ex = STDEXEC;
 
 import cli;
+import hybrid_executor;
+import ops;
 import io;
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -2054,32 +2055,6 @@ static ex::sender auto rmsnorm(
   return Sender{ex::schedule(scheduler) | ex::bulk(ex::par, input.extent(0), normalize_row)};
 }
 
-/* classic LayerNorm used inside the SigLIP vision tower */
-static ex::sender auto layernorm(ex::task_scheduler scheduler, std::mdspan<floatx, std::dims<2>> dst, std::mdspan<const floatx, std::dims<2>> src, const floatx *weight, const floatx *bias, float eps) {
-  return ex::schedule(scheduler) | ex::bulk(ex::par, dst.extent(0), [=](size_t i) noexcept {
-    float mean = 0.0f;
-    for (size_t j = 0; j < src.extent(1); j++) {
-      mean += (float)src[i, j];
-    }
-    mean /= (float)src.extent(1);
-
-    float var = 0.0f;
-
-    for (size_t j = 0; j < src.extent(1); j++) {
-      float diff = (float)src[i, j] - mean;
-      var += diff * diff;
-    }
-    var /= (float)src.extent(1);
-
-    float inv_std = 1.0f / sqrtf(var + eps);
-
-    for (size_t j = 0; j < src.extent(1); j++) {
-      dst[i, j] = (floatx)(((float)src[i, j] - mean) * inv_std * (float)weight[j] +
-                        (float)bias[j]);
-    }
-  });
-}
-
 /**
  * Symmetric per-vector quantization into int8 [-127, 127]
  * Q(fpx src (dim,)) ~= int8 dst (dim,) * fpx vec_scale (1,)
@@ -3461,7 +3436,7 @@ ex::sender auto stop_checkpoint(std::stop_token token) {
  * img: (img_px, img_px, 3)
  */
 int
-forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const TextConfig &tc, TextBuffer *tb,
+forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, const VisionEncoder &enc, const TextConfig &tc, TextBuffer *tb,
                VisionBuffer *vb, std::mdspan<const floatx, std::dims<3>> img, bool quant) {
   const VisionConfig *vc = &enc.config;
 
@@ -3606,7 +3581,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
 
     auto layer_work = exec::sequence(
       copyTo(scheduler, resid, activations),
-      layernorm(scheduler, activations, activations, layer.n1, layer.n1_b, vc->eps),
+      layernorm(executor, activations, activations, layer.n1, layer.n1_b, vc->eps),
       stop_checkpoint(token),
       quantize_input(activations, vb->x_i8, vb->xsc),
       ex::when_all(
@@ -3625,7 +3600,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
       add_bias_residual(layer.bo),
       stop_checkpoint(token),
       copyTo(scheduler, resid, activations),
-      layernorm(scheduler, activations, activations, layer.n2, layer.n2_b, vc->eps),
+      layernorm(executor, activations, activations, layer.n2, layer.n2_b, vc->eps),
       stop_checkpoint(token),
       quantize_input(activations, vb->x_i8, vb->xsc),
       project(hidden, layer.w1, activations, vb->x_i8, vb->xsc),
@@ -3641,7 +3616,7 @@ forward_vision(ex::task_scheduler scheduler, const VisionEncoder &enc, const Tex
   }
 
   /* post-norm + average pooling down to img_tok tokens */
-  ex::sync_wait(layernorm(scheduler, vb->x.view(), vb->x.view(), enc.post_n, enc.post_nb, vc->eps));
+  ex::sync_wait(layernorm(executor, vb->x.view(), vb->x.view(), enc.post_n, enc.post_nb, vc->eps));
   if (is_interrupted())
     return 1;
 
@@ -4292,6 +4267,7 @@ forward_gemma_prefill(
 /* Prefill the entire image together so its soft tokens see each other. */
 int
 forward_gemma_image(
+  const hybrid_executor& executor,
   ex::task_scheduler scheduler,
   const GemmaModel   &model,
   TextBuffer   *tb,
@@ -4313,7 +4289,7 @@ forward_gemma_image(
   if (!can_prefill(tb, model.quant, pos, img_tok)) return 1;
 
   std::mdspan img(image, enc->config.img_px, enc->config.img_px, 3);
-  if (forward_vision(scheduler, *enc, dec->config, tb, vb, img, model.quant) == 1)
+  if (forward_vision(executor, scheduler, *enc, dec->config, tb, vb, img, model.quant) == 1)
   {
     return 1;
   }
@@ -4690,8 +4666,8 @@ sample(
   auto &[prefill_elapsed, prefill_toks, gen_elapsed, gen_toks] = stats;
 
   std::unique_ptr<VisionBuffer> vb;
-  exec::static_thread_pool pool{8};
-  ex::task_scheduler scheduler(pool.get_scheduler());
+  hybrid_executor executor{8};
+  ex::task_scheduler scheduler(executor);
 
   // `<bos>` is always the very first token of the sequence
   prf_t0      = now_sec();
@@ -4750,7 +4726,7 @@ sample(
         if (!vb && model->encoder) {
           vb = std::make_unique<VisionBuffer>(model->encoder->config, model->quant);
         }
-        if (forward_gemma_image(scheduler,
+        if (forward_gemma_image(executor, scheduler,
               *model, tb, vb.get(), injected.image, pos, is_last
             ) == 1)
         {
