@@ -6,7 +6,14 @@ module;
 #include <exec/env.hpp>
 #include <exec/static_thread_pool.hpp>
 
+#include <optional>
+#include <stdexcept>
+#include <exec/variant_sender.hpp>
 export module hybrid_executor;
+export import cpu_backend;
+#ifdef GEMMA_ENABLE_CUDA
+export import cuda_backend;
+#endif
 
 export enum class execution_policy { manual, automatic, cooperative };
 
@@ -16,23 +23,9 @@ export struct compute_resource_id {
   bool operator==(const compute_resource_id&) const noexcept = default;
 };
 
-export struct cpu_backend {
-  using scheduler_type = exec::static_thread_pool::scheduler;
-  explicit cpu_backend(std::uint32_t count);
-private:
-  exec::static_thread_pool pool;
-
-public:
-  scheduler_type scheduler;
-
-  template<class Sender>
-  auto transform_bulk(Sender&& sender) const {
-    auto& [tag, data, child] = sender;
-    auto& [policy, shape, fn] = data;
-    // Preserve the upstream work and let the selected backend partition the bulk range.
-    auto native = exec::write_attrs(std::forward_like<Sender>(child), scheduler);
-    return tag(std::move(native), policy.__get(), shape, std::forward_like<Sender>(fn));
-  }
+template<class Backend, class Op>
+concept executable_on = requires(const Backend& backend, Op& op) {
+  { execute_on(backend, op) } -> STDEXEC::sender;
 };
 
 export struct hybrid_sender;
@@ -45,10 +38,32 @@ export class hybrid_executor {
   friend auto execute(hybrid_executor executor, Operation op) {
     return STDEXEC::just(std::move(executor), std::move(op))
          | STDEXEC::let_value([](hybrid_executor& owner, Operation& operation) {
-             return execute_on(owner.dispatch(), operation);
+             return owner.select(operation);
            });
   }
 
+  template<class Op>
+  auto select(Op& op) const {
+    static_assert(executable_on<cpu_backend, Op>);
+#ifdef GEMMA_ENABLE_CUDA
+    if constexpr (executable_on<cuda_backend, Op>) {
+      using result = exec::variant_sender<decltype(execute_on(dispatch(), op)),
+          decltype(execute_on(*gpu(), op))>;
+      if (gpu() && (policy_ == execution_policy::automatic ||
+                    (policy_ == execution_policy::manual && target_ != default_resource)))
+        return result{execute_on(*gpu(), op)};
+      return result{execute_on(dispatch(), op)};
+    } else
+#endif
+    {
+      if (policy_ == execution_policy::manual && target_ != default_resource)
+        throw std::invalid_argument("operation unsupported on selected resource");
+      return execute_on(dispatch(), op);
+    }
+  }
+#ifdef GEMMA_ENABLE_CUDA
+  const cuda_backend* gpu() const noexcept;
+#endif
   friend struct hybrid_sender;
   friend struct hybrid_domain;
   struct impl;
@@ -63,6 +78,7 @@ public:
 
   static constexpr compute_resource_id default_resource{0};
 
+  [[nodiscard]] std::optional<compute_resource_id> cuda_resource() const noexcept;
   explicit hybrid_executor(std::uint32_t thread_count);
   [[nodiscard]] execution_policy policy() const noexcept { return policy_; }
   [[nodiscard]] hybrid_executor with_policy(execution_policy policy) const;

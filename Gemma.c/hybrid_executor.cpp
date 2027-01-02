@@ -1,5 +1,7 @@
 module;
 #include <cstdint>
+#include <cstdio>
+#include <optional>
 #include <memory>
 #include <stdexcept>
 #include <stdexec/execution.hpp>
@@ -9,17 +11,34 @@ module hybrid_executor;
 
 namespace ex = STDEXEC;
 
-cpu_backend::cpu_backend(std::uint32_t count) : pool(count), scheduler(pool.get_scheduler()) {}
-
 struct hybrid_executor::impl {
-  explicit impl(std::uint32_t count) : cpu(count) {}
-
-  cpu_backend cpu;
-
-  const backend* find(compute_resource_id id) const noexcept {
-    return id == default_resource ? &cpu : nullptr;
+  explicit impl(std::uint32_t count) : cpu(count) {
+#ifdef GEMMA_ENABLE_CUDA
+    try {
+      gpu.emplace(0, cpu.scheduler);
+    } catch (const std::runtime_error& error) {
+      std::fprintf(stderr, "CUDA unavailable, using CPU: %s\n", error.what());
+    }
+#endif
   }
+  cpu_backend cpu;
+#ifdef GEMMA_ENABLE_CUDA
+  std::optional<cuda_backend> gpu;
+#endif
 };
+
+#ifdef GEMMA_ENABLE_CUDA
+const cuda_backend* hybrid_executor::gpu() const noexcept {
+  return state_->gpu ? &*state_->gpu : nullptr;
+}
+#endif
+
+std::optional<compute_resource_id> hybrid_executor::cuda_resource() const noexcept {
+#ifdef GEMMA_ENABLE_CUDA
+  if (gpu()) return compute_resource_id{1};
+#endif
+  return std::nullopt;
+}
 
 hybrid_executor::hybrid_executor(std::uint32_t thread_count) {
   if (thread_count == 0) {
@@ -45,7 +64,7 @@ hybrid_executor hybrid_executor::with_policy(execution_policy policy, compute_re
   if (policy != execution_policy::manual) {
     throw std::invalid_argument("only manual execution accepts a resource ID");
   }
-  if (!state_->find(target)) {
+  if (target != default_resource && cuda_resource() != target) {
     throw std::invalid_argument("unknown compute resource");
   }
   auto copy = *this;
@@ -55,9 +74,8 @@ hybrid_executor hybrid_executor::with_policy(execution_policy policy, compute_re
 }
 
 auto hybrid_executor::dispatch() const noexcept -> const backend& {
-  // Manual targets are validated at selection. With a single resource both
-  // automatic selection and cooperative execution use the entire CPU pool.
-  return *state_->find(policy_ == execution_policy::manual ? target_ : default_resource);
+  // Generic schedule and bulk always run on the host.
+  return state_->cpu;
 }
 
 auto hybrid_executor::query(ex::get_forward_progress_guarantee_t tag) const noexcept

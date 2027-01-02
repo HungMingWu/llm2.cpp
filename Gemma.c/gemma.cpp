@@ -148,6 +148,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <mutex>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -2849,6 +2850,24 @@ ex::sender auto stop_checkpoint(std::stop_token token) {
            });
 }
 
+// Spawned work cannot send errors to its scope. Report the first failure
+// after joining all siblings, before any downstream operation reads their output.
+struct projection_errors {
+  std::mutex mutex;
+  std::exception_ptr first;
+
+  auto capture() {
+    return ex::upon_error([this](std::exception_ptr e) noexcept {
+      std::lock_guard lock(mutex);
+      if (!first) first = e;
+    });
+  }
+
+  void check() {
+    if (first) std::rethrow_exception(first);
+  }
+};
+
 /**
  * Vision forward pass (SigLIP)
  * img: (img_px, img_px, 3)
@@ -2977,9 +2996,10 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
       }
     });
 
+    projection_errors errors;
     // Each head owns its score matrix and a disjoint range of output columns.
     auto attention = exec::lifetime([&](auto &scope) {
-      return ex::just() | ex::then([=, scope_token = scope.get_token()] {
+      return ex::just() | ex::then([=, &errors, scope_token = scope.get_token()] {
         for (int h = 0; h < vc->n_heads; ++h) {
           auto scores = std::submdspan(vb->scores.view(), h, std::full_extent, std::full_extent);
           const auto cols = std::pair{h * hdim, (h + 1) * hdim};
@@ -2991,7 +3011,7 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
             gemm_fpx_nn(scheduler, std::submdspan(att_out, std::full_extent, cols),
                         std::submdspan(xv, std::full_extent, cols), scores)
           );
-          ex::spawn(std::move(head) | ex::upon_error([](auto) noexcept { std::terminate(); }),
+          ex::spawn(std::move(head) | errors.capture(),
                     scope_token);
         }
       });
@@ -3010,7 +3030,7 @@ forward_vision(const hybrid_executor& executor, ex::task_scheduler scheduler, co
       stop_checkpoint(token),
       std::move(add_qkv_bias),
       stop_checkpoint(token),
-      std::move(attention),
+      std::move(attention) | ex::then([&] { errors.check(); }),
       stop_checkpoint(token),
       quantize_input(att_out, vb->x_i8, vb->xsc),
       project(activations, layer.wo, att_out, vb->x_i8, vb->xsc),
@@ -3394,8 +3414,9 @@ forward_decoder_chunk(
   });
 
   // spawn requires senders without error completions.
-  auto submit = [](auto scope_token, auto work) {
-    auto on_error = ex::upon_error([](auto) noexcept { std::terminate(); });
+  projection_errors errors;
+  auto submit = [&](auto scope_token, auto work) {
+    auto on_error = errors.capture();
     ex::spawn(std::move(work) | std::move(on_error), scope_token);
   };
 
@@ -3478,6 +3499,7 @@ forward_decoder_chunk(
     co_await stop_checkpoint(token);
     co_await quantize_input(x, tb->x_i8, tb->xsc);
     co_await std::move(qkv_projection);
+    errors.check();
     co_await stop_checkpoint(token);
     co_await make_qk_normalization_sender(scheduler, q_rows, k_rows, layer, *tc);
     co_await stop_checkpoint(token);
@@ -3489,6 +3511,7 @@ forward_decoder_chunk(
     co_await std::move(update_cache);
     co_await stop_checkpoint(token);
     co_await std::move(attention);
+    errors.check();
     co_await stop_checkpoint(token);
     co_await quantize_input(xo_rows, tb->xo_i8, tb->xosc);
     co_await project(x, layer.wo, xo_rows, tb->xo_i8, tb->xosc);
@@ -4807,7 +4830,7 @@ main(int argc, char **argv)
 
   ScopeExit arguments([&] { free_utf8_argv(utf8_argv, argc); });
 
-  int result = [&]() -> int {
+  auto run = [&]() -> int {
   try {
     options = cli::parse<Options>(
       std::span(argv, static_cast<std::size_t>(argc)).subspan(1)
@@ -4928,7 +4951,15 @@ main(int argc, char **argv)
   }
 
   return 0;
-  }();
+  };
+
+  int result;
+  try {
+    result = run();
+  } catch (const std::exception& error) {
+    std::println(stderr, "error: {}", error.what());
+    return 1;
+  }
 
   if (g_errmsg[0] != '\0')
   {

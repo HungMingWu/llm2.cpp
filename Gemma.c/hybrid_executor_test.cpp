@@ -4,6 +4,10 @@
 #include <cmath>
 #include <mdspan>
 #include <span>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+#include <cstdint>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -72,7 +76,13 @@ bool check_gemm_fpx(hybrid_executor executor, std::size_t m, std::size_t n, std:
       mat[j, l] = static_cast<int>((2 * j + l) % 7) - 3;
 
   auto pending = gemm_fpx(std::move(executor), dst, mat, src);
-  if (out.front() != 99 || !ex::sync_wait(std::move(pending))) return false;
+  if (out.front() != 99) return false;
+  const auto start = std::chrono::steady_clock::now();
+  if (!ex::sync_wait(std::move(pending))) return false;
+  if (std::getenv("GEMMA_CUDA_TIMING")) {
+    std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+    std::fprintf(stderr, "GEMM %zux%zux%zu end-to-end %.3f ms\n", m, n, k, elapsed.count());
+  }
   for (std::size_t i = 0; i < m; ++i)
     for (std::size_t j = 0; j < n; ++j) {
       float expected = 0;
@@ -82,7 +92,59 @@ bool check_gemm_fpx(hybrid_executor executor, std::size_t m, std::size_t n, std:
   return true;
 }
 
-int main() {
+#ifdef GEMMA_ENABLE_CUDA
+// Probe the backend selected by the executor without exposing its internals.
+struct gemm_count {};
+auto execute_on(const cpu_backend&, gemm_count) { return ex::just(std::uint64_t{0}); }
+auto execute_on(const cuda_backend& gpu, gemm_count) { return ex::just(gpu.completed_gemms()); }
+
+bool check_cuda(hybrid_executor base, compute_resource_id id) {
+  auto gpu = base.with_policy(execution_policy::manual, id);
+  auto cpu = base.with_policy(execution_policy::manual);
+  auto count = [&] { return std::get<0>(ex::sync_wait(execute(base, gemm_count{})).value()); };
+  auto initial = count();
+  if (!check_gemm_fpx(cpu, 3, 5, 7) || count() != initial) return false;
+  if (!check_gemm_fpx(base, 3, 5, 7) || count() != initial + 1) return false;
+  try {
+    (void)check_layernorm(gpu);
+    return false;
+  } catch (const std::invalid_argument&) {
+  }
+
+  // Non-unit column stride and simultaneous submissions sharing one stream.
+  std::array<float, 8> data{1, 99, 2, 99, 3, 99, 4, 99};
+  std::layout_stride::mapping<std::dims<2>> mapping(
+      std::dims<2>(2, 2), std::array<std::size_t, 2>{4, 2});
+  cuda_backend::input input(data.data(), mapping);
+  std::array<float, 4> a{}, b{};
+  std::array<float, 4> identity{1, 0, 0, 1};
+  if (!ex::sync_wait(ex::when_all(
+          gemm_fpx(gpu, std::mdspan(a.data(), 2, 2), input, input),
+          gemm_fpx(gpu, std::mdspan(b.data(), 2, 2),
+                   std::mdspan(identity.data(), 2, 2), input)))) return false;
+  std::array<float, 4> zero{1, 2, 3, 4};
+  std::mdspan empty(data.data(), 2, 0);
+  if (!ex::sync_wait(gemm_fpx(gpu, std::mdspan(zero.data(), 2, 2), empty, empty)) ||
+      zero != std::array<float, 4>{}) return false;
+  try {
+    (void)ex::sync_wait(gemm_fpx(gpu, std::mdspan(zero.data(), 1, 2), input, input));
+    return false;
+  } catch (const std::invalid_argument&) {
+  }
+
+  std::array<float, 6> fractions{0.3f, 0.6f, -0.7f, 0.2f, -0.5f, 0.1f};
+  std::mdspan x(fractions.data(), 2, 3);
+  std::array<float, 4> reference{}, actual{};
+  if (!ex::sync_wait(gemm_fpx(cpu, std::mdspan(reference.data(), 2, 2), x, x)) ||
+      !ex::sync_wait(gemm_fpx(gpu, std::mdspan(actual.data(), 2, 2), x, x))) return false;
+  for (std::size_t i = 0; i < actual.size(); ++i)
+    if (!(std::abs(actual[i] - reference[i]) < 1e-5f)) return false;
+  return count() == initial + 4 && a == std::array<float, 4>{5, 11, 11, 25}
+      && b == std::array<float, 4>{1, 2, 3, 4};
+}
+#endif
+
+int main(int argc, char** argv) {
   try {
     hybrid_executor invalid{0};
     return 1;
@@ -102,6 +164,17 @@ int main() {
   if (!ex::sync_wait(std::move(pending))) return 7;
   using policy = execution_policy;
   hybrid_executor base{4};
+  if (!base.cuda_resource() && argc > 1 && std::string_view(argv[1]) == "--require-cuda") {
+    std::fprintf(stderr, "CUDA test requires a usable GPU\n");
+    return 15;
+  }
+#ifdef GEMMA_ENABLE_CUDA
+  if (auto id = base.cuda_resource()) {
+    if (!check_cuda(base, *id)) return 16;
+  } else {
+    std::fprintf(stderr, "CUDA unavailable, testing CPU fallback only\n");
+  }
+#endif
   auto manual = base.with_policy(policy::manual, hybrid_executor::default_resource);
   auto cooperative = manual.with_policy(policy::cooperative);
   if (base.policy() != policy::automatic || manual.policy() != policy::manual ||
@@ -110,7 +183,7 @@ int main() {
       cooperative.with_policy(policy::automatic) != base) return 8;
 
   try {
-    (void)base.with_policy(policy::manual, compute_resource_id{1});
+    (void)base.with_policy(policy::manual, compute_resource_id{99});
     return 9;
   } catch (const std::invalid_argument&) {
   }

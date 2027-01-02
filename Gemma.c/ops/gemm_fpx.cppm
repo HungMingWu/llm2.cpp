@@ -361,6 +361,14 @@ STDEXEC::sender auto execute_on(const cpu_backend& backend, gemm_fpx_op<T> op) {
   return Sender{gemm_fpx_blocked(scheduler, dst, mat, src)};
 }
 
+#ifdef GEMMA_ENABLE_CUDA
+inline STDEXEC::sender auto execute_on(const cuda_backend& backend, gemm_fpx_op<float> op) {
+  return STDEXEC::schedule(backend.scheduler) | STDEXEC::then([&backend, op] {
+    backend.gemm(op.dst, op.mat, op.src);
+  });
+}
+#endif
+
 template<class T>
 STDEXEC::sender auto gemm_fpx(hybrid_executor executor,
     std::mdspan<T, std::dims<2>> dst,
