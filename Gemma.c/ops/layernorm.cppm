@@ -9,8 +9,10 @@ module;
 export module ops:layernorm;
 import hybrid_executor;
 
+export {
+
 // Views are borrowed through completion. The source may alias the destination.
-export template<class T>
+template<class T>
 struct layernorm_op {
   std::mdspan<T, std::dims<2>> dst;
   std::mdspan<const T, std::dims<2>> src;
@@ -19,7 +21,7 @@ struct layernorm_op {
   float eps;
 };
 
-export template<class T>
+template<class T>
 STDEXEC::sender auto execute_on(const cpu_backend& backend, layernorm_op<T> op) {
   return STDEXEC::schedule(backend.scheduler)
        | STDEXEC::bulk(STDEXEC::par, op.dst.extent(0), [op](std::size_t i) noexcept {
@@ -45,10 +47,12 @@ STDEXEC::sender auto execute_on(const cpu_backend& backend, layernorm_op<T> op) 
          });
 }
 
-export template<class T>
+template<class T>
 STDEXEC::sender auto layernorm(hybrid_executor executor,
     std::mdspan<T, std::dims<2>> dst,
     std::mdspan<const std::type_identity_t<T>, std::dims<2>> src,
     const T* weight, const T* bias, float eps) {
   return execute(std::move(executor), layernorm_op<T>{dst, src, weight, bias, eps});
+}
+
 }

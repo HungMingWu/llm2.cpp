@@ -5,6 +5,9 @@ add_subdirectory(stdexec)
 
 set(GEMMA_MODULES
   hybrid_executor.cppm
+  gemma_support.cppm
+  ops/gemm_fpx.cppm
+  ops/gemv_fpx.cppm
   ops/ops.cppm
   ops/layernorm.cppm
 )

@@ -3,8 +3,10 @@
 #include <chrono>
 #include <cmath>
 #include <mdspan>
+#include <span>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <stdexec/execution.hpp>
 
 import hybrid_executor;
@@ -36,6 +38,47 @@ bool check_layernorm(hybrid_executor executor) {
   for (std::size_t i = 0; i < input.size(); ++i) {
     if (!(std::abs(output[i] - expected[i]) < 1e-5f) || input[i] != output[i]) return false;
   }
+  return true;
+}
+
+bool check_gemv_fpx(hybrid_executor executor, std::size_t rows) {
+  const std::array<float, 5> vec{1, -2, 0.5f, 0, 3};
+  std::vector<float> weights(rows * vec.size()), output(rows, -999);
+  std::mdspan mat(weights.data(), rows, vec.size());
+  for (std::size_t i = 0; i < rows; ++i)
+    for (std::size_t j = 0; j < vec.size(); ++j)
+      mat[i, j] = static_cast<float>(i + j);
+
+  auto pending = gemv_fpx(std::move(executor), std::span(output), mat, vec.data());
+  for (float value : output) if (value != -999) return false;
+  if (!ex::sync_wait(std::move(pending))) return false;
+  for (std::size_t i = 0; i < rows; ++i)
+    if (output[i] != 2.5f * static_cast<float>(i) + 11.0f) return false;
+  return true;
+}
+
+bool check_gemm_fpx(hybrid_executor executor, std::size_t m, std::size_t n, std::size_t k) {
+  // Padded inputs exercise the strided views used by attention heads.
+  std::vector<float> a(m * (k + 1), 99), b(n * (k + 2), 99), out(m * n, 99);
+  std::mdspan dst(out.data(), m, n);
+  const auto cols = std::pair{std::size_t{0}, k};
+  auto src = std::submdspan(std::mdspan(a.data(), m, k + 1), std::full_extent, cols);
+  auto mat = std::submdspan(std::mdspan(b.data(), n, k + 2), std::full_extent, cols);
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t l = 0; l < k; ++l)
+      src[i, l] = static_cast<int>((i + 3 * l) % 11) - 5;
+  for (std::size_t j = 0; j < n; ++j)
+    for (std::size_t l = 0; l < k; ++l)
+      mat[j, l] = static_cast<int>((2 * j + l) % 7) - 3;
+
+  auto pending = gemm_fpx(std::move(executor), dst, mat, src);
+  if (out.front() != 99 || !ex::sync_wait(std::move(pending))) return false;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float expected = 0;
+      for (std::size_t l = 0; l < k; ++l) expected += src[i, l] * mat[j, l];
+      if (dst[i, j] != expected) return false;
+    }
   return true;
 }
 
@@ -78,6 +121,11 @@ int main() {
   }
 
   for (auto selected : {base, manual, cooperative}) {
+    for (auto rows : {0, 1, 63, 64, 65, 257})
+      if (!check_gemv_fpx(selected, rows)) return 14;
+    if (!check_gemm_fpx(selected, 3, 11, 5) || !check_gemm_fpx(selected, 8, 8, 9) ||
+        !check_gemm_fpx(selected, 10, 3, 7) || !check_gemm_fpx(selected, 137, 265, 259))
+      return 13;
     if (!check_layernorm(selected)) return 12;
     if (ex::get_env(ex::schedule(selected)) != selected) return 11;
     if (int result = check_scheduler(selected)) return result;
